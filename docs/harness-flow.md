@@ -1,0 +1,68 @@
+# MLOps Pipeline Plugin — Harness Flow & Docs Map
+
+Tài liệu tóm tắt ngắn gọn để bất kỳ harness / AI agent nào đọc nhanh là hiểu ngay **luồng chạy chuẩn**, **cách đổi role không cần restart DSH**, **các cổng kiểm tra (gates/approvals)**, và **nơi đọc sâu trong `docs/`** nếu quên chi tiết.
+
+---
+
+## 1. Bản đồ tài liệu (`If you forget, read...`)
+
+| Cần nhớ / kiểm tra gì? | Đọc file nào |
+|---|---|
+| Kiến trúc tổng thể, state machine, approval policy, guardrails | [docs/architecture.md](architecture.md) |
+| Cài đặt, `.env` precedence, CLI (`init-workspace`, `create-run`, `approve`, `transition`), tra cứu 22 tools, tích hợp DSH | [docs/documentation.md](documentation.md) |
+| Yêu cầu Node/Python, cấu trúc thư mục workspace, quyền ACL | [docs/infrastructure.md](infrastructure.md) |
+| Thiết kế tối ưu token (`TO-01`..`TO-11`), `token_management` trong `config.yaml`, `usage`/`grant-budget` | [docs/token-optimization/implementation.md](token-optimization/implementation.md) |
+| Trạng thái nghiệm thu & giới hạn đã biết của từng hạng mục token optimization | [docs/token-optimization/checklist.md](token-optimization/checklist.md) |
+| Quyền & luật riêng của từng agent | [agents/data-agent/AGENT.md](../agents/data-agent/AGENT.md), [agents/trainer-agent/AGENT.md](../agents/trainer-agent/AGENT.md), [agents/evaluator-agent/AGENT.md](../agents/evaluator-agent/AGENT.md) |
+| Skill chuyên môn theo bước | `skills/mlops-pipeline-flow/SKILL.md`, `skills/vision-triage/SKILL.md`, `skills/dataset-audit/SKILL.md`, `skills/yolo-self-healing/SKILL.md`, `skills/model-diagnosis/SKILL.md` |
+
+---
+
+## 2. Luồng chạy chuẩn từ đầu đến cuối
+
+```mermaid
+flowchart LR
+    A["1. Onboarding<br/>mlops_onboarding_status → configure_workspace_root → init_workspace → bootstrap_python_env → create_run"] --> B["2. Data Agent<br/>scan_images → process_images → vision_triage → roboflow/verify → generate_version/export_yolo → audit_dataset"]
+    B -->|"audit_dataset.passed == true"| C["3. Trainer Agent<br/>switch_agent_role(trainer-agent/all) → probe_hardware → approve(start-training) → start_training"]
+    C -->|"CUDA_OOM & attempts < 2"| C2["Self-Heal<br/>read_stderr → propose_heal_config → approve(retry-training) → start_training"]
+    C2 --> C
+    C -->|"best.pt valid"| D["4. Evaluator Agent<br/>switch_agent_role(evaluator-agent/all) → eval_golden_set(baseline + candidate) → compare_models → generate_report"]
+```
+
+### Bước 1 — Onboarding (Bootstrap tools, chạy được ở mọi role)
+1. `mlops_onboarding_status()` — kiểm tra `workspaceRoot`, Python readiness, workspaces đã có, và `activeRole`.
+2. Nếu `status === "NEEDS_WORKSPACE_ROOT"`: gọi `configure_workspace_root({ workspaceRoot })`.
+3. Nếu chưa có workspace: gọi `init_workspace({ workspaceId, domain, classes, mode, ... })` để tạo cấu trúc thư mục, `config.yaml`, `AGENTS.md`, và `.env`.
+4. Nếu Python chưa đủ gói: gọi `bootstrap_python_env({ confirm: true, profile: "core" | "full" })`.
+   - Mặc định `reuseExisting: true`: tự tái sử dụng `<workspaceRoot>/.venv`, `PYTHON_EXECUTABLE`, `<pluginRoot>/.venv`, hoặc `py` nếu đã đủ gói cho `profile` (tránh tải lại PyTorch/Ultralytics).
+5. `create_run({ workspaceId, runId? })` — khởi tạo run ở stage `DISCOVERED`.
+
+### Bước 2 — Data (`data-agent`, hoặc `all`)
+- Local mode: `scan_images` → `process_images` → `vision_triage` (`provider: "auto" | "local_rule" | "manual" | "gemini"`) → chuẩn bị YOLO dataset → `audit_dataset`.
+- Cloud mode bổ sung: `drive_list` / `drive_download` → `roboflow_upload` → `verify_batch` → xin CLI `approve --action dataset-version` → `generate_version` → `export_yolo` → `audit_dataset`.
+- **Gate bắt buộc:** `audit_dataset` phải trả `passed: true` và được lưu vào SQLite trước khi chuyển sang `WAITING_TRAIN_APPROVAL` và trước khi `start_training` được phép chạy.
+
+### Bước 3 — Training (`trainer-agent`, hoặc `all`)
+- Nếu đang ở `data-agent` và `lockAgentRole` không bật: gọi `switch_agent_role({ role: "trainer-agent" })` (hoặc `/mlops-role trainer-agent` trong DSH UI, hoặc dùng `runtimeAgentRole: "all"` ngay từ đầu) để không phải restart DSH.
+- `probe_hardware()` → kiểm tra GPU/VRAM/CPU.
+- Người có quyền cấp approval một lần từ trusted CLI: `approve --action start-training --config-file ...` (hash khớp tuyệt đối với `input` gửi vào `start_training`).
+- `start_training({ workspaceId, runId, approvalId, datasetPath, config, attempt })`.
+- Nếu `CUDA_OOM` và `attempts < 2`: `read_stderr` → `propose_heal_config` → xin approval mới `--action retry-training` → gọi lại `start_training`.
+- **Gate bắt buộc:** `start_training` phải hoàn tất với `candidatePath` (`best.pt`) hợp lệ trước khi chuyển sang `EVALUATING`.
+
+### Bước 4 — Evaluation & So sánh model (`evaluator-agent`, hoặc `all`)
+- Nếu đang ở role khác: gọi `switch_agent_role({ role: "evaluator-agent" })` (hoặc `/mlops-role evaluator-agent`).
+- Chạy `eval_golden_set` **2 lần** trên cùng `goldenDataYaml` & `goldenChecksum`:
+  1. `modelRole: "baseline"` (model production/cũ).
+  2. `modelRole: "candidate"` (model `best.pt` mới train).
+- Chạy `compare_models`: Core tự đọc bản `baseline` & `candidate` đã persist trong SQLite, tính `delta = candidate - baseline`, trả `KEEP_BASELINE` nếu `delta.map50 < 0` hoặc recall dưới ngưỡng `evaluation.minRecallByClass`, ngược lại `PROMOTE_CANDIDATE` (`productionChanged` luôn là `false`).
+- Chạy `generate_report` để ghi `<runId>-evaluation.json` và `.md` vào `artifacts/`.
+
+---
+
+## 3. Các lệnh & cơ chế không bao giờ được bỏ qua
+
+- **Không tự thay `models/production/best.pt`** và **không ghi vào `golden_test_set/`**.
+- **Không giả approval trong code/prompt:** các action `dataset-version`, `start-training`, `retry-training`, `budget-increase` chỉ chấp nhận `approvalId` từ trusted CLI (`src/cli.ts` → `ApprovalGate`).
+- **Đổi code TypeScript (`src/*.ts`):** luôn chạy `npm.cmd run build` (tạo `dist/src/*.js`) rồi cập nhật/reload bản cài trong DSH; **đổi Python (`tools/*.py`, `scripts/health_check.py`)** có hiệu lực ngay ở lần gọi kế tiếp.
+- **Đọc payload lớn bị nén:** dùng `read_tool_artifact({ workspaceId, runId, artifactRef, offset, limit })` thay vì đòi in toàn bộ danh sách ảnh/kết quả.

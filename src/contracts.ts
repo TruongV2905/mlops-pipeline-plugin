@@ -22,6 +22,7 @@ export const EVENT_TYPES = [
 
 export type EventType = (typeof EVENT_TYPES)[number]
 export type AgentId = 'data-agent' | 'trainer-agent' | 'evaluator-agent'
+export type RuntimeRoleMode = AgentId | 'all'
 export type ApprovalPolicy = 'never' | 'dataset-version' | 'start-training' | 'retry-training' | 'budget-increase'
 export type WorkspaceMode = 'local' | 'cloud'
 

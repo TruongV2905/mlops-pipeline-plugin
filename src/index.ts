@@ -13,7 +13,7 @@ import { StateStore } from './state-store.js'
 import { createTokenManagementServices, type TokenManagementServices } from './token-management/index.js'
 import { WorkspaceRegistry } from './workspace.js'
 import type { DshContext } from './adapters/dsh.js'
-import type { AgentId } from './contracts.js'
+import type { AgentId, RuntimeRoleMode } from './contracts.js'
 
 export const name = 'mlops-pipeline'
 export const inject = ['tools']
@@ -24,7 +24,8 @@ export interface PluginConfig {
   statePath?: string
   pythonExecutable?: string
   pluginRoot?: string
-  runtimeAgentRole?: AgentId
+  runtimeAgentRole?: RuntimeRoleMode
+  lockAgentRole?: boolean
   bootstrapPath?: string
 }
 
@@ -33,7 +34,8 @@ export const Config: Schema<PluginConfig> = Schema.object({
   statePath: Schema.string().description('SQLite state path relative to workspaceRoot (default: .mlops/state.sqlite)'),
   pythonExecutable: Schema.string().description('Python >= 3.11 executable path (auto-detects .venv or py if omitted)'),
   pluginRoot: Schema.string().description('Override plugin root directory (optional)'),
-  runtimeAgentRole: Schema.union(['data-agent', 'trainer-agent', 'evaluator-agent']).description('Trusted agent role for this mount (defaults to MLOPS_RUNTIME_AGENT_ROLE or data-agent)'),
+  runtimeAgentRole: Schema.union(['data-agent', 'trainer-agent', 'evaluator-agent', 'all']).description('Active agent role or "all" to mount data, trainer, and evaluator tools together without restarting DSH (defaults to MLOPS_RUNTIME_AGENT_ROLE or data-agent)'),
+  lockAgentRole: Schema.boolean().description('Lock runtimeAgentRole so switch_agent_role cannot switch roles dynamically (for dedicated single-role subagent mounts)'),
   bootstrapPath: Schema.string().description('Optional bootstrap config path override'),
 })
 
@@ -72,7 +74,8 @@ export async function createPluginCore(config: PluginConfig): Promise<PluginCore
     healthEnvironment: { ...process.env, ...rootEnv },
   })
   const pythonExecutable = resolvedPython.executable
-  const runtimeAgentRole = parseAgentRole(config.runtimeAgentRole ?? nonEmpty(environment.MLOPS_RUNTIME_AGENT_ROLE) ?? 'data-agent')
+  const rawRole = config.runtimeAgentRole ?? nonEmpty(environment.MLOPS_RUNTIME_AGENT_ROLE) ?? 'data-agent'
+  const runtimeAgentRole = rawRole === 'all' ? 'data-agent' : parseAgentRole(rawRole)
   const store = new StateStore(statePath)
   const events = new EventBus(store)
   const approvals = new ApprovalGate(store)

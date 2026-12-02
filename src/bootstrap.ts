@@ -3,6 +3,7 @@ import { accessSync, constants as fsConstants, existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import type { RuntimeRoleMode } from './contracts.js'
 import { loadEnvFile } from './env-file.js'
 import { GuardrailError, PluginError, ValidationError } from './errors.js'
 import { killProcessTree } from './python-runner.js'
@@ -42,7 +43,8 @@ const FULL_REQUIRED_MODULES = [
 ] as const
 
 export interface BootstrapConfigRecord {
-  workspaceRoot: string
+  workspaceRoot?: string
+  runtimeAgentRole?: RuntimeRoleMode
   updatedAt: string
 }
 
@@ -91,9 +93,14 @@ export async function loadBootstrapConfig(bootstrapPath = defaultBootstrapPath()
     const parsed = JSON.parse(raw) as unknown
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
     const rec = parsed as Record<string, unknown>
-    if (typeof rec.workspaceRoot !== 'string' || !rec.workspaceRoot.trim()) return undefined
+    const workspaceRoot = typeof rec.workspaceRoot === 'string' && rec.workspaceRoot.trim()
+      ? path.resolve(rec.workspaceRoot.trim())
+      : undefined
+    const runtimeAgentRole = parseRuntimeRoleMode(typeof rec.runtimeAgentRole === 'string' ? rec.runtimeAgentRole : undefined)
+    if (!workspaceRoot && !runtimeAgentRole) return undefined
     return {
-      workspaceRoot: path.resolve(rec.workspaceRoot.trim()),
+      ...(workspaceRoot ? { workspaceRoot } : {}),
+      ...(runtimeAgentRole ? { runtimeAgentRole } : {}),
       updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : new Date().toISOString(),
     }
   } catch (error) {
@@ -106,15 +113,44 @@ export async function saveBootstrapWorkspaceRoot(
   workspaceRoot: string,
   pluginRoot: string,
   bootstrapPath = defaultBootstrapPath(),
-): Promise<BootstrapConfigRecord> {
+): Promise<BootstrapConfigRecord & { workspaceRoot: string }> {
   const resolved = validateBootstrapWorkspaceRoot(workspaceRoot, pluginRoot)
   await mkdir(resolved, { recursive: true })
   await mkdir(path.dirname(bootstrapPath), { recursive: true })
-  const record: BootstrapConfigRecord = { workspaceRoot: resolved, updatedAt: new Date().toISOString() }
+  const existing = await loadBootstrapConfig(bootstrapPath)
+  const record: BootstrapConfigRecord & { workspaceRoot: string } = {
+    workspaceRoot: resolved,
+    ...(existing?.runtimeAgentRole ? { runtimeAgentRole: existing.runtimeAgentRole } : {}),
+    updatedAt: new Date().toISOString(),
+  }
   const tmpPath = `${bootstrapPath}.tmp`
   await writeFile(tmpPath, `${JSON.stringify(record, null, 2)}\n`, 'utf8')
   await rename(tmpPath, bootstrapPath)
   return record
+}
+
+export async function saveBootstrapRuntimeRole(
+  runtimeAgentRole: RuntimeRoleMode,
+  bootstrapPath = defaultBootstrapPath(),
+): Promise<BootstrapConfigRecord & { runtimeAgentRole: RuntimeRoleMode }> {
+  await mkdir(path.dirname(bootstrapPath), { recursive: true })
+  const existing = await loadBootstrapConfig(bootstrapPath)
+  const record: BootstrapConfigRecord & { runtimeAgentRole: RuntimeRoleMode } = {
+    ...(existing?.workspaceRoot ? { workspaceRoot: existing.workspaceRoot } : {}),
+    runtimeAgentRole,
+    updatedAt: new Date().toISOString(),
+  }
+  const tmpPath = `${bootstrapPath}.tmp`
+  await writeFile(tmpPath, `${JSON.stringify(record, null, 2)}\n`, 'utf8')
+  await rename(tmpPath, bootstrapPath)
+  return record
+}
+
+function parseRuntimeRoleMode(value: string | undefined): RuntimeRoleMode | undefined {
+  if (value === 'data-agent' || value === 'trainer-agent' || value === 'evaluator-agent' || value === 'all') {
+    return value
+  }
+  return undefined
 }
 
 export function validateBootstrapWorkspaceRoot(candidate: string, pluginRoot: string): string {

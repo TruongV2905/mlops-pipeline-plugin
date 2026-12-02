@@ -7,9 +7,11 @@ import {
   getOnboardingStatus,
   listDiscoveredWorkspaces,
   loadBootstrapConfig,
+  saveBootstrapRuntimeRole,
   saveBootstrapWorkspaceRoot,
 } from '../bootstrap.js'
-import type { AgentId, JsonObject, JsonSchema, JsonValue, WorkspaceMode } from '../contracts.js'
+import type { AgentId, JsonObject, JsonSchema, JsonValue, RuntimeRoleMode, WorkspaceMode } from '../contracts.js'
+import { filterNonEmptyEnv, loadEnvFile } from '../env-file.js'
 import { GuardrailError, ValidationError } from '../errors.js'
 import type { PluginCore, PluginConfig } from '../index.js'
 import { createPluginCore } from '../index.js'
@@ -28,8 +30,22 @@ interface DshToolsService {
     execute: (args: Record<string, unknown>, exec: DshToolExecution) => Promise<unknown>
   }): () => void
 }
+export interface DshCommandResult {
+  kind: 'success' | 'error'
+  text: string
+}
+interface DshCommandsService {
+  register(definition: {
+    name: string
+    description: string
+    input?: { hint?: string }
+    handler: (invocation: { rawInput?: string }) => DshCommandResult | Promise<DshCommandResult>
+  }): () => void
+}
 export interface DshContext {
   tools: DshToolsService
+  commands?: DshCommandsService
+  inject?: (services: string[], callback: (ctx: DshContext) => void) => () => void
   effect?: (factory: () => void | (() => void) | Promise<() => void>) => void
 }
 
@@ -39,33 +55,99 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
   const pluginRoot = path.resolve(config.pluginRoot ?? fileURLToPath(new URL('../../..', import.meta.url)))
   const bootstrapPath = config.bootstrapPath ?? defaultBootstrapPath()
   const lockedWorkspaceRoot = nonEmpty(config.workspaceRoot) ?? nonEmpty(process.env.MLOPS_WORKSPACE_ROOT) ?? nonEmpty(process.env.WORKSPACE_ROOT)
-  let activeWorkspaceRoot = lockedWorkspaceRoot ?? (await loadBootstrapConfig(bootstrapPath))?.workspaceRoot
-  const runtimeAgentRole: AgentId = config.runtimeAgentRole
-    ?? parseOptionalRole(nonEmpty(process.env.MLOPS_RUNTIME_AGENT_ROLE))
-    ?? 'data-agent'
+  const roleLocked = config.lockAgentRole === true || nonEmpty(process.env.MLOPS_LOCK_AGENT_ROLE) === 'true'
+  const explicitRoleMode = parseOptionalRoleMode(nonEmpty(config.runtimeAgentRole))
+    ?? parseOptionalRoleMode(nonEmpty(process.env.MLOPS_RUNTIME_AGENT_ROLE))
+
+  let bootstrapRecord: Awaited<ReturnType<typeof loadBootstrapConfig>>
+  if (!lockedWorkspaceRoot || !explicitRoleMode) {
+    try {
+      bootstrapRecord = await loadBootstrapConfig(bootstrapPath)
+    } catch (error) {
+      const code = error instanceof Error && 'code' in error ? error.code : undefined
+      if (!lockedWorkspaceRoot || (code !== 'EPERM' && code !== 'EACCES')) throw error
+    }
+  }
+  let activeWorkspaceRoot = lockedWorkspaceRoot ?? bootstrapRecord?.workspaceRoot
 
   let core: PluginCore | undefined
-  const initCoreForRoot = async (root: string): Promise<PluginCore> => {
+  const initCoreForRoot = async (root: string, roleOverride?: RuntimeRoleMode): Promise<PluginCore> => {
     await mkdir(path.resolve(root), { recursive: true })
+    const effectiveConfigRole = roleOverride ?? config.runtimeAgentRole
     return createPluginCore({
       ...config,
       pluginRoot,
       workspaceRoot: root,
-      ...(config.runtimeAgentRole ? { runtimeAgentRole: config.runtimeAgentRole } : {}),
+      ...(effectiveConfigRole ? { runtimeAgentRole: effectiveConfigRole } : {}),
     })
   }
 
+  let rootEnvRoleMode: RuntimeRoleMode | undefined
   if (activeWorkspaceRoot) {
-    core = await initCoreForRoot(activeWorkspaceRoot)
+    try {
+      const rootEnv = filterNonEmptyEnv(await loadEnvFile(path.join(path.resolve(activeWorkspaceRoot), '.env')))
+      rootEnvRoleMode = parseOptionalRoleMode(nonEmpty(rootEnv.MLOPS_RUNTIME_AGENT_ROLE))
+    } catch {
+      rootEnvRoleMode = undefined
+    }
   }
 
-  const disposers: Array<() => void> = []
-  try {
+  let activeRoleMode: RuntimeRoleMode =
+    explicitRoleMode
+    ?? rootEnvRoleMode
+    ?? bootstrapRecord?.runtimeAgentRole
+    ?? 'data-agent'
+
+  if (activeWorkspaceRoot) {
+    core = await initCoreForRoot(activeWorkspaceRoot, activeRoleMode)
+  }
+
+  const toolDisposers: Array<() => void> = []
+  const commandDisposers: Array<() => void> = []
+
+  const buildOnboardingPayload = (status: Awaited<ReturnType<typeof getOnboardingStatus>>) => ({
+    ...status,
+    activeRole: activeRoleMode,
+    roleLocked,
+    docs: {
+      flow: path.join(pluginRoot, 'docs', 'harness-flow.md'),
+      guide: path.join(pluginRoot, 'docs', 'documentation.md'),
+      architecture: path.join(pluginRoot, 'docs', 'architecture.md'),
+      tokenOptimization: path.join(pluginRoot, 'docs', 'token-optimization', 'checklist.md'),
+    },
+  })
+
+  const disposeRoleTools = () => {
+    for (const dispose of toolDisposers.splice(0)) dispose()
+  }
+
+  const switchRoleMode = async (nextRole: RuntimeRoleMode) => {
+    if (roleLocked) {
+      throw new GuardrailError('ROLE_SWITCH_LOCKED', 'runtimeAgentRole is locked by host configuration or environment')
+    }
+    const previousRole = activeRoleMode
+    activeRoleMode = nextRole
+    await saveBootstrapRuntimeRole(nextRole, bootstrapPath)
+    if (activeWorkspaceRoot) {
+      core?.close()
+      core = await initCoreForRoot(activeWorkspaceRoot, nextRole)
+    }
+    const registeredTools = registerToolsForMode(activeRoleMode)
+    return {
+      previousRole,
+      activeRole: activeRoleMode,
+      restartRequired: false,
+      registeredTools,
+    }
+  }
+
+  const registerToolsForMode = (mode: RuntimeRoleMode): string[] => {
+    disposeRoleTools()
     const definitions = core ? core.registry.list() : TOOL_DEFINITIONS.map((item) => structuredClone(item))
-    const activeRole = core ? core.runtimeAgentRole : runtimeAgentRole
+    const registeredNames: string[] = []
 
     for (const definition of definitions) {
-      if (!definition.allowedAgents.includes(activeRole)) continue
+      if (mode !== 'all' && !definition.allowedAgents.includes(mode)) continue
       const isBootstrap = definition.scope === 'bootstrap'
       const parameters: JsonSchema = isBootstrap
         ? definition.inputSchema
@@ -81,7 +163,9 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
             additionalProperties: false,
           }
 
-      disposers.push(ctx.tools.register({
+      const effectiveAgent: AgentId = mode === 'all' ? definition.allowedAgents[0]! : mode
+
+      toolDisposers.push(ctx.tools.register({
         name: definition.name,
         description: definition.description,
         parameters,
@@ -106,12 +190,12 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
           if (isBootstrap) {
             validateSchema(definition.inputSchema, args)
             if (definition.action === 'mlops_onboarding_status') {
-              return getOnboardingStatus({
+              return buildOnboardingPayload(await getOnboardingStatus({
                 pluginRoot,
                 ...(activeWorkspaceRoot ? { workspaceRoot: activeWorkspaceRoot } : {}),
                 workspaceRootLocked: Boolean(lockedWorkspaceRoot),
                 ...(config.pythonExecutable ? { directPythonExecutable: config.pythonExecutable } : {}),
-              })
+              }))
             }
             if (definition.action === 'configure_workspace_root') {
               if (lockedWorkspaceRoot) {
@@ -120,13 +204,20 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
               const saved = await saveBootstrapWorkspaceRoot(String(args.workspaceRoot), pluginRoot, bootstrapPath)
               core?.close()
               activeWorkspaceRoot = saved.workspaceRoot
-              core = await initCoreForRoot(activeWorkspaceRoot)
-              return getOnboardingStatus({
+              core = await initCoreForRoot(activeWorkspaceRoot, activeRoleMode)
+              return buildOnboardingPayload(await getOnboardingStatus({
                 pluginRoot,
                 workspaceRoot: activeWorkspaceRoot,
                 workspaceRootLocked: false,
                 ...(config.pythonExecutable ? { directPythonExecutable: config.pythonExecutable } : {}),
-              })
+              }))
+            }
+            if (definition.action === 'switch_agent_role') {
+              const requested = parseOptionalRoleMode(String(args.role))
+              if (!requested) {
+                throw new ValidationError('role must be data-agent, trainer-agent, evaluator-agent, or all')
+              }
+              return switchRoleMode(requested)
             }
             if (!activeWorkspaceRoot || !core) {
               throw new ValidationError('workspaceRoot is not configured yet; call configure_workspace_root first')
@@ -179,7 +270,7 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
                 ...(exec.signal ? { signal: exec.signal } : {}),
               })
               core.close()
-              core = await initCoreForRoot(activeWorkspaceRoot)
+              core = await initCoreForRoot(activeWorkspaceRoot, activeRoleMode)
               return { status: 'READY', workspaceRoot: activeWorkspaceRoot, profile, timeoutMs, python }
             }
             throw new ValidationError(`Unsupported bootstrap action ${definition.action}`)
@@ -193,20 +284,73 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
           const run = core.store.getRun(workspaceId, runId)
           if (!run) throw new Error(`Run ${runId} was not created; call create_run first`)
           const result = await core.orchestrator.callTool(
-            workspaceId, runId, core.runtimeAgentRole, definition.name, input as JsonObject,
+            workspaceId, runId, effectiveAgent, definition.name, input as JsonObject,
             typeof approvalId === 'string' ? approvalId : undefined, exec.signal,
           )
           return result.terminal.data
         },
       }))
+      registeredNames.push(definition.name)
+    }
+
+    return registeredNames
+  }
+
+  const registerSlashCommands = (cmdCtx: DshContext) => {
+    if (!cmdCtx.commands?.register) return
+    commandDisposers.push(cmdCtx.commands.register({
+      name: 'mlops-role',
+      description: 'Show or switch active MLOps role (data-agent, trainer-agent, evaluator-agent, all) without restarting DSH',
+      input: { hint: '<data-agent|trainer-agent|evaluator-agent|all>' },
+      handler: async ({ rawInput }) => {
+        const arg = rawInput?.trim()
+        if (!arg) {
+          return {
+            kind: 'success',
+            text: `Active MLOps role: ${activeRoleMode}${roleLocked ? ' (locked)' : ''}. Switch with /mlops-role <data-agent|trainer-agent|evaluator-agent|all>.`,
+          }
+        }
+        const parsed = parseOptionalRoleMode(arg)
+        if (!parsed) {
+          return {
+            kind: 'error',
+            text: `Invalid role "${arg}". Expected one of: data-agent, trainer-agent, evaluator-agent, all.`,
+          }
+        }
+        try {
+          const switched = await switchRoleMode(parsed)
+          return {
+            kind: 'success',
+            text: `Switched MLOps role: ${switched.previousRole} -> ${switched.activeRole} (${switched.registeredTools.length} tools active, no DSH restart needed).`,
+          }
+        } catch (error) {
+          return {
+            kind: 'error',
+            text: error instanceof Error ? error.message : String(error),
+          }
+        }
+      },
+    }))
+  }
+
+  try {
+    registerToolsForMode(activeRoleMode)
+    if (ctx.commands?.register) {
+      registerSlashCommands(ctx)
+    } else if (typeof ctx.inject === 'function') {
+      commandDisposers.push(ctx.inject(['commands'], (injectedCtx) => {
+        registerSlashCommands(injectedCtx)
+      }))
     }
   } catch (error) {
-    for (const dispose of disposers.splice(0)) dispose()
+    disposeRoleTools()
+    for (const dispose of commandDisposers.splice(0)) dispose()
     core?.close()
     throw error
   }
   ctx.effect?.(() => () => {
-    for (const dispose of disposers.splice(0)) dispose()
+    disposeRoleTools()
+    for (const dispose of commandDisposers.splice(0)) dispose()
     core?.close()
   })
   return core
@@ -237,8 +381,8 @@ function nonEmpty(value: string | undefined): string | undefined {
   return value && value.trim().length > 0 ? value.trim() : undefined
 }
 
-function parseOptionalRole(value: string | undefined): AgentId | undefined {
-  if (value === 'data-agent' || value === 'trainer-agent' || value === 'evaluator-agent') return value
+function parseOptionalRoleMode(value: string | undefined): RuntimeRoleMode | undefined {
+  if (value === 'data-agent' || value === 'trainer-agent' || value === 'evaluator-agent' || value === 'all') return value
   return undefined
 }
 

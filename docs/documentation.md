@@ -354,6 +354,7 @@ User click hoặc thông báo ngoài hệ thống không thay thế evidence. N�
 | Tool | Agent | Approval | Mục đích |
 | --- | --- | --- | --- |
 | `hello_world` | Cả ba | Không | Smoke test TypeScript-to-Python |
+| `switch_agent_role` | Cả ba | Không | Chuyển role (`data-agent`, `trainer-agent`, `evaluator-agent`, `all`) trực tiếp trong DSH không cần restart (trừ khi bật `lockAgentRole`) |
 
 ### 9.2. Data tools
 
@@ -490,8 +491,9 @@ Trong DSH (mô hình Install → Configure → Enable → Use):
 - `data-agent`.
 - `trainer-agent`.
 - `evaluator-agent`.
+- `all` (mount toàn bộ tool của cả 3 role cùng lúc, mỗi tool tự thực thi theo role hợp lệ trong catalog để không cần chuyển role thủ công).
 
-Adapter chỉ đăng ký tool thuộc role đó. Muốn mount ba role đồng thời cần cơ chế scope thực tế của DSH release đang dùng; không dùng payload của model để giả role.
+Khi chạy với một role riêng lẻ (mặc định `data-agent`), bạn có thể chuyển role trực tiếp **không cần restart DSH** bằng tool `switch_agent_role` hoặc lệnh `/mlops-role <data-agent|trainer-agent|evaluator-agent|all>` trong DSH UI (trừ khi bật `lockAgentRole: true` / `MLOPS_LOCK_AGENT_ROLE=true` để khóa cứng role cho từng subagent riêng). Không dùng payload của model để tự giả role.
 
 Checklist integration test bắt buộc:
 

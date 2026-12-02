@@ -15,7 +15,7 @@ Evaluate baseline and candidate on the same fixed golden set, compare metrics un
 
 ## Allowed tools
 
-`mlops_onboarding_status`, `configure_workspace_root`, `list_workspaces`, `init_workspace`, `create_run`, `bootstrap_python_env`, `eval_golden_set`, `compare_models`, `query_run_stats`, `read_tool_artifact`, `generate_report`, `hello_world`.
+`mlops_onboarding_status`, `configure_workspace_root`, `list_workspaces`, `init_workspace`, `create_run`, `bootstrap_python_env`, `switch_agent_role`, `eval_golden_set`, `compare_models`, `query_run_stats`, `read_tool_artifact`, `generate_report`, `hello_world`.
 
 ## Rules
 

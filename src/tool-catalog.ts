@@ -138,6 +138,26 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     timeoutMs: 600_000,
   },
   {
+    name: "switch_agent_role",
+    description:
+      "Switch the active MLOps agent role (data-agent, trainer-agent, evaluator-agent, or all) live in DSH without restarting.",
+    script: "@core",
+    action: "switch_agent_role",
+    scope: "bootstrap",
+    inputSchema: object(
+      {
+        role: {
+          type: "string",
+          enum: ["data-agent", "trainer-agent", "evaluator-agent", "all"],
+        },
+      },
+      ["role"],
+    ),
+    allowedAgents: ["data-agent", "trainer-agent", "evaluator-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 5_000,
+  },
+  {
     name: "hello_world",
     description: "Run the TypeScript-to-Python connectivity smoke test.",
     script: "tools/hello_world.py",

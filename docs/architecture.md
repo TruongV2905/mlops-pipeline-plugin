@@ -114,11 +114,12 @@ Plugin không chứa API key, workspace path hoặc cloud credential mặc đị
 
 `src/adapters/dsh.ts` cố ý giữ contract nhỏ:
 
-- `ctx.tools.register(...)` để đăng ký tool.
+- `ctx.tools.register(...)` để đăng ký tool và cập nhật động khi đổi role.
+- `ctx.commands?.register(...)` (hoặc `ctx.inject(['commands'], ...)`) để đăng ký slash command `/mlops-role`.
 - `ctx.effect(...)` để dọn tài nguyên khi plugin bị unmount.
-- `runtimeAgentRole` do host cấu hình để lọc tool được phép đăng ký.
+- `runtimeAgentRole` do host cấu hình (`data-agent`, `trainer-agent`, `evaluator-agent`, hoặc `all`) để lọc tool được phép đăng ký; khi không bật `lockAgentRole`, có thể chuyển role trực tiếp qua `switch_agent_role` hoặc `/mlops-role` mà không cần restart DSH.
 
-Mỗi tool public nhận thêm `workspaceId`, `runId` và tùy chọn `approvalId`; input nghiệp vụ được validate theo schema trong catalog. Adapter không chấp nhận `agentId` từ model. Agent identity được lấy từ cấu hình runtime đáng tin cậy.
+Mỗi tool public nhận thêm `workspaceId`, `runId` và tùy chọn `approvalId`; input nghiệp vụ được validate theo schema trong catalog. Adapter không chấp nhận `agentId` từ model. Agent identity được lấy từ cấu hình runtime đáng tin cậy (ở chế độ `all`, adapter ánh xạ mỗi tool sang đúng `allowedAgents[0]` của tool đó trong catalog).
 
 Khi unmount, adapter hủy toàn bộ đăng ký và đóng Core. Các API session, native handoff hoặc multi-agent scoping khác chưa được giả định. Vì DSH runtime thật chưa có trong môi trường kiểm thử, trạng thái tích hợp hiện tại là:
 

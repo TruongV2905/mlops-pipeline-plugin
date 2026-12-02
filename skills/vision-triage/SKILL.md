@@ -1,3 +1,11 @@
+---
+name: vision-triage
+description: >-
+  Assess whether a processed image is suitable for annotation and training
+  (KEPT, REJECTED, or BORDERLINE) while distinguishing foreground blur from
+  background bokeh. Use when triaging processed images in data-agent.
+---
+
 # Vision Triage
 
 Use this skill when the Data Agent must assess whether a processed image is suitable for annotation/training.

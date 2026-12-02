@@ -20,7 +20,7 @@ Prepare a traceable, immutable dataset candidate for training. The agent may pla
 
 ## Allowed tools
 
-`mlops_onboarding_status`, `configure_workspace_root`, `list_workspaces`, `init_workspace`, `create_run`, `bootstrap_python_env`, `scan_images`, `drive_list`, `drive_download`, `drive_upload`, `process_images`, `vision_triage`, `roboflow_upload`, `verify_batch`, `generate_version`, `export_yolo`, `audit_dataset`, `read_tool_artifact`, `hello_world`.
+`mlops_onboarding_status`, `configure_workspace_root`, `list_workspaces`, `init_workspace`, `create_run`, `bootstrap_python_env`, `switch_agent_role`, `scan_images`, `drive_list`, `drive_download`, `drive_upload`, `process_images`, `vision_triage`, `roboflow_upload`, `verify_batch`, `generate_version`, `export_yolo`, `audit_dataset`, `read_tool_artifact`, `hello_world`.
 
 ## Rules
 
@@ -33,4 +33,4 @@ Prepare a traceable, immutable dataset candidate for training. The agent may pla
 
 ## Termination and handoff
 
-Stop with a clear error if cloud credentials/capabilities are unavailable, evidence is incomplete, `data.yaml` is invalid, or audit fails. Handoff to Trainer Agent only when the batch is verified, the version/export is immutable, `audit_dataset.passed` is true, and the handoff event cites the audit artifact.
+Stop with a clear error if cloud credentials/capabilities are unavailable, evidence is incomplete, `data.yaml` is invalid, or audit fails. Handoff to Trainer Agent only when the batch is verified, the version/export is immutable, `audit_dataset.passed` is true, and the handoff event cites the audit artifact. In single-mount DSH (when `lockAgentRole` is not enabled), call `switch_agent_role({ role: "trainer-agent" })` (or `"all"`) to expose training tools live without restarting DSH.

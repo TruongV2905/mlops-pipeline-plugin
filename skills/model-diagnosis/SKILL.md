@@ -1,3 +1,11 @@
+---
+name: model-diagnosis
+description: >-
+  Evaluate baseline vs candidate models on the fixed golden test set, check
+  mAP50 and per-class recall thresholds, and produce evidence-based
+  recommendations without modifying production weights.
+---
+
 # Model Diagnosis
 
 Use this skill after evaluation on the fixed golden set.

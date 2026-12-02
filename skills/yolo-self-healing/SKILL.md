@@ -1,3 +1,11 @@
+---
+name: yolo-self-healing
+description: >-
+  Diagnose CUDA_OOM training failures and propose bounded batch/workers
+  retry configurations (max 2 retries with fresh human approval). Use only
+  after a real or explicitly labelled simulated training failure.
+---
+
 # YOLO Self-Healing
 
 Use this skill only after a real or explicitly labelled simulated training failure.
