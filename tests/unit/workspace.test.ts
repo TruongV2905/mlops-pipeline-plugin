@@ -28,6 +28,22 @@ test('workspace registry reports missing config clearly', async () => {
   await assert.rejects(registry.resolve('broken'), (error: unknown) => error instanceof ValidationError)
 })
 
+test('workspace registry reuses unchanged config and reloads edits without restart', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'mlops-config-refresh-'))
+  const workspace = await createWorkspace(root, 'refreshable')
+  const registry = await WorkspaceRegistry.create(root)
+  const first = await registry.resolve('refreshable')
+  const cached = await registry.resolve('refreshable')
+  assert.equal(cached, first)
+
+  const configPath = path.join(workspace, 'config.yaml')
+  const source = await readFile(configPath, 'utf8')
+  await writeFile(configPath, source.replace('pollingIntervalSeconds: 30', 'pollingIntervalSeconds: 45'), 'utf8')
+  const refreshed = await registry.resolve('refreshable')
+  assert.notEqual(refreshed, first)
+  assert.equal(refreshed.config.pollingIntervalSeconds, 45)
+})
+
 test('initWorkspace scaffolds domain-agnostic workspace without overwriting existing files', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'mlops-init-ws-'))
   const targetRoot = path.join(root, 'workspaces')

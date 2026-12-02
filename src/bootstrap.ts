@@ -151,6 +151,8 @@ export function resolvePythonExecutableInfo(options: {
   directExecutable?: string
   processEnvExecutable?: string
   workspaceEnvExecutable?: string
+  healthEnvironment?: NodeJS.ProcessEnv
+  profile?: 'core' | 'full'
 }): PythonProbeResult {
   const candidates: Array<{ executable: string; source: PythonProbeResult['source'] }> = []
   if (options.directExecutable?.trim()) {
@@ -172,7 +174,10 @@ export function resolvePythonExecutableInfo(options: {
   if (candidates.length === 0) {
     const systemCandidates = process.platform === 'win32' ? ['py', 'python', 'python3'] : ['python3', 'python']
     for (const cmd of systemCandidates) {
-      const probe = probePython(cmd, options.pluginRoot)
+      const probe = probePython(cmd, options.pluginRoot, {
+        ...(options.healthEnvironment ? { environment: options.healthEnvironment } : {}),
+        ...(options.profile ? { profile: options.profile } : {}),
+      })
       if (probe.available) return { ...probe, source: 'system-probe' }
     }
     return {
@@ -183,17 +188,26 @@ export function resolvePythonExecutableInfo(options: {
   }
 
   const chosen = candidates[0]!
-  const probe = probePython(chosen.executable, options.pluginRoot)
+  const probe = probePython(chosen.executable, options.pluginRoot, {
+    ...(options.healthEnvironment ? { environment: options.healthEnvironment } : {}),
+    ...(options.profile ? { profile: options.profile } : {}),
+  })
   return { ...probe, source: chosen.source }
 }
 
-export function probePython(executable: string, pluginRoot: string): Omit<PythonProbeResult, 'source'> {
+export function probePython(
+  executable: string,
+  pluginRoot: string,
+  options: { environment?: NodeJS.ProcessEnv; profile?: 'core' | 'full' } = {},
+): Omit<PythonProbeResult, 'source'> {
+  const environment = { ...process.env, ...options.environment }
   const ver = spawnSync(executable, ['--version'], {
     encoding: 'utf8',
     shell: false,
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 5_000,
+    env: environment,
   })
   if (ver.status !== 0) {
     return { executable, available: false }
@@ -203,12 +217,13 @@ export function probePython(executable: string, pluginRoot: string): Omit<Python
   if (!existsSync(healthScript)) {
     return { executable, available: true, version }
   }
-  const hc = spawnSync(executable, [healthScript], {
+  const hc = spawnSync(executable, [healthScript, '--profile', options.profile ?? 'full'], {
     encoding: 'utf8',
     shell: false,
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 10_000,
+    env: environment,
   })
   if (hc.status === 0 && hc.stdout) {
     try {
@@ -275,11 +290,16 @@ export async function getOnboardingStatus(options: {
   workspaceRootLocked: boolean
   directPythonExecutable?: string
 }): Promise<OnboardingStatusReport> {
+  const healthEnvironment = options.workspaceRoot
+    ? await loadHealthEnvironment(options.workspaceRoot)
+    : process.env
   const python = resolvePythonExecutableInfo({
     pluginRoot: options.pluginRoot,
     ...(options.workspaceRoot ? { workspaceRoot: options.workspaceRoot } : {}),
     ...(options.directPythonExecutable ? { directExecutable: options.directPythonExecutable } : {}),
     ...(process.env.PYTHON_EXECUTABLE ? { processEnvExecutable: process.env.PYTHON_EXECUTABLE } : {}),
+    healthEnvironment,
+    profile: 'core',
   })
 
   if (!options.workspaceRoot) {
@@ -341,6 +361,28 @@ export async function getOnboardingStatus(options: {
   }
 }
 
+async function loadHealthEnvironment(workspaceRoot: string): Promise<NodeJS.ProcessEnv> {
+  const merged: NodeJS.ProcessEnv = { ...process.env }
+  const mergeFile = async (filePath: string) => {
+    try {
+      const values = await loadEnvFile(filePath)
+      for (const [key, value] of Object.entries(values)) {
+        if (value.trim()) merged[key] = value.trim()
+      }
+    } catch {
+      // Workspace discovery reports malformed/unreadable env files separately.
+    }
+  }
+  await mergeFile(path.join(workspaceRoot, '.env'))
+  if (!existsSync(workspaceRoot)) return merged
+  const entries = await readdir(workspaceRoot, { withFileTypes: true })
+  for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+    if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'node_modules') continue
+    await mergeFile(path.join(workspaceRoot, entry.name, '.env'))
+  }
+  return merged
+}
+
 export function hasRequiredProfileModules(
   healthCheck: Record<string, unknown> | undefined,
   profile: 'core' | 'full',
@@ -382,7 +424,7 @@ export async function bootstrapPythonVirtualEnv(options: {
 
   if (!force) {
     if (existsSync(venvPython)) {
-      const wsProbe = probePython(venvPython, options.pluginRoot)
+      const wsProbe = probePython(venvPython, options.pluginRoot, { profile })
       if (wsProbe.available && hasRequiredProfileModules(wsProbe.healthCheck, profile)) {
         return { ...wsProbe, source: 'workspace-venv', reused: true, installer: 'reused' }
       }
@@ -408,7 +450,7 @@ export async function bootstrapPythonVirtualEnv(options: {
         addCandidate(base.executable, base.source)
       }
       for (const candidate of reusableCandidates) {
-        const probe = probePython(candidate.executable, options.pluginRoot)
+        const probe = probePython(candidate.executable, options.pluginRoot, { profile })
         if (probe.available && hasRequiredProfileModules(probe.healthCheck, profile)) {
           return { ...probe, source: candidate.source, reused: true, installer: 'reused' }
         }
@@ -441,7 +483,7 @@ export async function bootstrapPythonVirtualEnv(options: {
       extraEnv: installerEnv,
     })
     if (installedWithUv) {
-      const probe = probePython(venvPython, options.pluginRoot)
+      const probe = probePython(venvPython, options.pluginRoot, { profile })
       return { ...probe, source: 'workspace-venv', reused: false, installer: 'uv' }
     }
   }
@@ -473,7 +515,7 @@ export async function bootstrapPythonVirtualEnv(options: {
     throw new PluginError('PYTHON_BOOTSTRAP_FAILED', `${formatCommandFailure('Failed to install Python dependencies', installRes)}${hint}`)
   }
 
-  const probe = probePython(venvPython, options.pluginRoot)
+  const probe = probePython(venvPython, options.pluginRoot, { profile })
   return { ...probe, source: 'workspace-venv', reused: false, installer: 'pip' }
 }
 

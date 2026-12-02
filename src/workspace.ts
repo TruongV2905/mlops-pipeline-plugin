@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parse, stringify } from "yaml";
@@ -32,6 +33,11 @@ export interface ResolvedWorkspace {
   root: string;
   config: WorkspaceConfig;
   agentsFile: string;
+}
+
+interface CachedWorkspace {
+  workspace: ResolvedWorkspace;
+  configHash: string;
 }
 
 export const DEFAULT_TOKEN_MANAGEMENT_CONFIG: TokenManagementConfig = {
@@ -109,7 +115,7 @@ export interface InitWorkspaceResult {
 
 export class WorkspaceRegistry {
   readonly root: string;
-  private readonly cache = new Map<string, ResolvedWorkspace>();
+  private readonly cache = new Map<string, CachedWorkspace>();
 
   private constructor(root: string) {
     this.root = root;
@@ -125,16 +131,25 @@ export class WorkspaceRegistry {
     refresh = false,
   ): Promise<ResolvedWorkspace> {
     validateWorkspaceId(workspaceId);
-    if (!refresh) {
-      const cached = this.cache.get(workspaceId);
-      if (cached) return cached;
-    }
     const guarded = await guardWorkspacePath(this.root, workspaceId, "read");
     const configPath = path.join(guarded.absolutePath, "config.yaml");
     const agentsFile = path.join(guarded.absolutePath, "AGENTS.md");
+    let configSource: string;
     let raw: unknown;
     try {
-      raw = parse(await readFile(configPath, "utf8"));
+      configSource = await readFile(configPath, "utf8");
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new ValidationError(
+        `Workspace ${workspaceId} is missing a readable config.yaml or AGENTS.md`,
+        { reason },
+      );
+    }
+    const configHash = createHash("sha256").update(configSource).digest("hex");
+    const cached = this.cache.get(workspaceId);
+    if (!refresh && cached?.configHash === configHash) return cached.workspace;
+    try {
+      raw = parse(configSource);
       await readFile(agentsFile, "utf8");
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
@@ -178,7 +193,7 @@ export class WorkspaceRegistry {
       config,
       agentsFile,
     };
-    this.cache.set(workspaceId, result);
+    this.cache.set(workspaceId, { workspace: result, configHash });
     return result;
   }
 

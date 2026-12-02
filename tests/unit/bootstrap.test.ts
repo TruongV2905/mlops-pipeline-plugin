@@ -5,8 +5,9 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { mountDshTools, type DshContext } from '../../src/adapters/dsh.js'
-import { bootstrapPythonVirtualEnv, Config, hasRequiredProfileModules, resolvePythonExecutableInfo, runBoundedCommand } from '../../src/index.js'
+import { bootstrapPythonVirtualEnv, Config, getOnboardingStatus, hasRequiredProfileModules, resolvePythonExecutableInfo, runBoundedCommand } from '../../src/index.js'
 import { GuardrailError, ValidationError } from '../../src/errors.js'
+import { createWorkspace } from '../helpers.js'
 
 interface RegisteredTool {
   name: string
@@ -191,6 +192,60 @@ test('hasRequiredProfileModules distinguishes core vs full requirements', () => 
   assert.equal(hasRequiredProfileModules({ ...coreOnly, modules: { ...coreOnly.modules, ultralytics: true } }, 'full'), true)
   assert.equal(hasRequiredProfileModules({ ...coreOnly, supportedPython: false }, 'core'), false)
   assert.equal(hasRequiredProfileModules(undefined, 'core'), false)
+})
+
+test('onboarding health check receives workspace env and core profile', async () => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'mlops-health-env-'))
+  const pluginRoot = path.join(temp, 'plugin')
+  const workspaceRoot = path.join(temp, 'workspaces')
+  await mkdir(path.join(pluginRoot, 'scripts'), { recursive: true })
+  const workspace = await createWorkspace(workspaceRoot, 'health')
+  await writeFile(path.join(workspace, '.env'), [
+    'GEMINI_API_KEY=test-gemini',
+    'GEMINI_MODEL=test-model',
+    'ROBOFLOW_API_KEY=test-roboflow',
+    'GOOGLE_APPLICATION_CREDENTIALS=credentials.json',
+    '',
+  ].join('\n'), 'utf8')
+  await writeFile(
+    path.join(pluginRoot, 'scripts', 'health_check.py'),
+    `const profileIndex = process.argv.indexOf('--profile')
+const profile = profileIndex >= 0 ? process.argv[profileIndex + 1] : 'missing'
+console.log(JSON.stringify({
+  supportedPython: true,
+  profile,
+  configuration: {
+    GEMINI_API_KEY: Boolean(process.env.GEMINI_API_KEY),
+    ROBOFLOW_API_KEY: Boolean(process.env.ROBOFLOW_API_KEY),
+    GOOGLE_APPLICATION_CREDENTIALS: Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS),
+  },
+  geminiModelConfigured: Boolean(process.env.GEMINI_MODEL),
+  modules: { PIL: true, psutil: true, yaml: true, ultralytics: false },
+  localReady: profile === 'core',
+}))\n`,
+    'utf8',
+  )
+
+  const status = await getOnboardingStatus({
+    pluginRoot,
+    workspaceRoot,
+    workspaceRootLocked: false,
+    directPythonExecutable: process.execPath,
+  })
+  const health = status.python.healthCheck as {
+    profile: string
+    configuration: Record<string, boolean>
+    geminiModelConfigured: boolean
+    localReady: boolean
+  }
+  assert.equal(health.profile, 'core')
+  assert.deepEqual(health.configuration, {
+    GEMINI_API_KEY: true,
+    ROBOFLOW_API_KEY: true,
+    GOOGLE_APPLICATION_CREDENTIALS: true,
+  })
+  assert.equal(health.geminiModelConfigured, true)
+  assert.equal(health.localReady, true)
 })
 
 test('bootstrapPythonVirtualEnv reuses an already-ready Python environment without recreating .venv', async () => {

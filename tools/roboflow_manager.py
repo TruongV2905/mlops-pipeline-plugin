@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
-import os
+import shutil
+import uuid
 from pathlib import Path
 
-from common import ToolError, guard_path, require_env, run, sha256_file
+from common import ToolError, guard_path, require_env, resolve_under_root, run, sha256_file
 
 
 def dispatch(_request, data):
@@ -114,18 +115,73 @@ def generate_version(project, data):
 
 def export_yolo(project, data):
     destination = guard_path(data["workspaceRoot"], data["destination"], mutation=True)
-    if destination.exists() and any(destination.iterdir()):
-        raise ToolError("VERSION_IMMUTABLE", "Export destination already exists and is not empty")
-    destination.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        if not destination.is_dir() or any(destination.iterdir()):
+            raise ToolError("VERSION_IMMUTABLE", "Export destination already exists and is not empty")
+        destination.rmdir()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.partial")
     version_value = int(data["versionId"]) if str(data["versionId"]).isdigit() else data["versionId"]
     try:
-        dataset = project.version(version_value).download("yolov11", location=str(destination), overwrite=False)
+        project.version(version_value).download("yolov11", location=str(staging), overwrite=True)
+        yaml_path = normalize_data_yaml(staging)
+        staging.rename(destination)
     except Exception as exc:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        if isinstance(exc, ToolError):
+            raise
         raise ToolError("ROBOFLOW_EXPORT_FAILED", "Roboflow YOLO export failed", {"error": str(exc)}) from exc
-    yaml_path = next(destination.rglob("data.yaml"), None)
+    final_yaml = destination / yaml_path.relative_to(staging)
+    return {
+        "source": "roboflow-python-sdk", "versionId": str(data["versionId"]),
+        "exportPath": str(destination), "dataYaml": str(final_yaml), "datasetLocation": str(destination),
+    }
+
+
+def normalize_data_yaml(root: Path) -> Path:
+    try:
+        import yaml
+    except ImportError as exc:
+        raise ToolError("DEPENDENCY_MISSING", "PyYAML is required to normalize a Roboflow export") from exc
+    yaml_path = next(root.rglob("data.yaml"), None)
     if yaml_path is None:
         raise ToolError("DATA_YAML_MISSING", "Roboflow export completed without data.yaml")
-    return {"source": "roboflow-python-sdk", "versionId": str(data["versionId"]), "exportPath": str(destination), "dataYaml": str(yaml_path), "datasetLocation": str(getattr(dataset, "location", destination))}
+    try:
+        original = yaml_path.read_text(encoding="utf-8")
+        config = yaml.safe_load(original) or {}
+    except Exception as exc:
+        raise ToolError("DATA_YAML_INVALID", "Roboflow data.yaml could not be parsed", {"error": str(exc)}) from exc
+    if not isinstance(config, dict):
+        raise ToolError("DATA_YAML_INVALID", "Roboflow data.yaml root must be a mapping")
+    changed = False
+    for split in ("train", "val", "test"):
+        if split not in config:
+            continue
+        was_list = isinstance(config[split], list)
+        raw_values = config[split] if was_list else [config[split]]
+        fixed = []
+        for raw in raw_values:
+            if not isinstance(raw, str):
+                raise ToolError("SPLIT_INVALID", f"Roboflow {split} path must be a string")
+            target = resolve_under_root(root, raw)
+            if target is None:
+                changed = True
+                continue
+            relative = target.relative_to(root.resolve()).as_posix()
+            changed = changed or relative != raw
+            fixed.append(relative)
+        if fixed:
+            config[split] = fixed if was_list else fixed[0]
+        else:
+            del config[split]
+            changed = True
+    if changed:
+        original_path = yaml_path.with_suffix(".yaml.orig")
+        if not original_path.exists():
+            original_path.write_text(original, encoding="utf-8")
+        yaml_path.write_text(yaml.safe_dump(config, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    return yaml_path
 
 
 def _remote_id(value):

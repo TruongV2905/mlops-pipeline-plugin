@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import hashlib
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from common import ToolError, guard_path, run, sha256_file
+from common import ToolError, guard_path, resolve_under_root, run, sha256_file
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
@@ -26,9 +25,7 @@ def audit(_request, data):
         raise ToolError("DATA_YAML_INVALID", "data.yaml could not be parsed", {"error": str(exc)}) from exc
     classes = parse_classes(config)
     expected = data["workspaceConfig"]["classes"]
-    findings = []
-    if classes != expected:
-        findings.append(issue("CLASS_MAPPING_MISMATCH", f"data.yaml classes {classes} do not match workspace classes {expected}"))
+    findings = compare_classes(classes, expected)
     split_files: dict[str, list[Path]] = {}
     for split in ("train", "val", "test"):
         if split not in config:
@@ -80,13 +77,16 @@ def audit(_request, data):
     if invalid_labels: findings.append(issue("INVALID_LABELS", f"{len(invalid_labels)} invalid label lines"))
     if leakage: findings.append(issue("SPLIT_LEAKAGE", f"{len(leakage)} image hashes occur across splits"))
     if golden_leakage: findings.append(issue("GOLDEN_SET_LEAKAGE", f"{len(golden_leakage)} golden images occur in the dataset"))
-    if underrepresented: findings.append(issue("CLASS_UNDERREPRESENTED", "Classes are below the configured minimum"))
+    if underrepresented: findings.append(issue("CLASS_UNDERREPRESENTED", "Classes are below the configured minimum", severity="warning"))
+    warnings = [finding for finding in findings if finding.get("severity") == "warning"]
+    errors = [finding for finding in findings if finding.get("severity") != "warning"]
     return {
-        "source": "local-dataset-audit", "passed": not findings, "dataYaml": str(yaml_path), "classes": classes,
+        "source": "local-dataset-audit", "passed": not errors, "dataYaml": str(yaml_path), "classes": classes,
         "splitCounts": {key: len(value) for key, value in split_files.items()},
         "classDistribution": {classes[index]: class_counts[index] for index in range(len(classes))},
         "missingLabels": missing_labels, "corruptImages": corrupt_images, "invalidLabels": invalid_labels,
-        "leakage": leakage, "goldenLeakage": golden_leakage, "underrepresented": underrepresented, "findings": findings,
+        "leakage": leakage, "goldenLeakage": golden_leakage, "underrepresented": underrepresented,
+        "findings": findings, "warnings": warnings,
     }
 
 
@@ -111,13 +111,19 @@ def resolve_images(root: Path, value) -> list[Path]:
     output = []
     for raw in values:
         if not isinstance(raw, str): raise ToolError("SPLIT_INVALID", "Split path must be a string")
-        target = (root / raw).resolve() if not Path(raw).is_absolute() else Path(raw).resolve()
-        try: target.relative_to(root.resolve())
-        except ValueError: raise ToolError("WORKSPACE_ESCAPE", "Dataset split escapes the dataset root") from None
+        target = resolve_under_root(root, raw)
+        if target is None:
+            raise ToolError("SPLIT_PATH_MISSING", f"Split path does not exist within the dataset root: {raw}")
         if target.is_file() and target.suffix.casefold() == ".txt":
             for line in target.read_text(encoding="utf-8-sig").splitlines():
-                item = (root / line).resolve()
-                if item.is_file(): output.append(item)
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                item = resolve_under_root(root, stripped)
+                if item is None or not item.is_file():
+                    raise ToolError("SPLIT_PATH_MISSING", f"Image list entry does not exist within the dataset root: {stripped}")
+                if item.suffix.casefold() in IMAGE_EXTENSIONS:
+                    output.append(item)
         elif target.is_dir():
             output.extend(item for item in target.rglob("*") if item.is_file() and item.suffix.casefold() in IMAGE_EXTENSIONS)
         else: raise ToolError("SPLIT_PATH_MISSING", f"Split path does not exist: {raw}")
@@ -146,7 +152,25 @@ def parse_label(line: str, class_count: int):
     return class_id
 
 
-def issue(code, message, **extra): return {"code": code, "message": message, **extra}
+def compare_classes(dataset_classes, expected):
+    if dataset_classes == expected:
+        return []
+    unknown = [name for name in dataset_classes if name not in expected]
+    if unknown:
+        return [issue("CLASS_MAPPING_MISMATCH", f"dataset has classes not present in workspace: {unknown}")]
+    positions = [expected.index(name) for name in dataset_classes]
+    if positions != sorted(positions):
+        return [issue("CLASS_ORDER_MISMATCH", f"class order {dataset_classes} conflicts with workspace {expected}")]
+    missing = [name for name in expected if name not in dataset_classes]
+    return [issue(
+        "CLASS_SUBSET",
+        f"version covers {len(dataset_classes)}/{len(expected)} workspace classes; missing={missing}",
+        severity="warning",
+    )]
+
+
+def issue(code, message, severity="error", **extra):
+    return {"code": code, "message": message, "severity": severity, **extra}
 
 
 if __name__ == "__main__":

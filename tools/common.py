@@ -108,6 +108,36 @@ def guard_path(workspace_root: str, candidate: str, mutation: bool = False) -> P
     return target
 
 
+def resolve_under_root(root: Path, raw: str) -> Path | None:
+    """Resolve dataset paths without allowing access outside ``root``.
+
+    Roboflow exports commonly write split paths such as ``../train/images``
+    even though the extracted directory is ``root/train/images``.  We first
+    try the path literally, then retry after stripping only leading ``.`` and
+    ``..`` components.  Every candidate must still resolve below ``root``.
+    """
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        return None
+    root_resolved = root.resolve(strict=True)
+    requested = Path(raw)
+    candidates = [requested]
+    if not requested.is_absolute():
+        parts = list(requested.parts)
+        while parts and parts[0] in (".", ".."):
+            parts.pop(0)
+        if parts and tuple(parts) != requested.parts:
+            candidates.append(Path(*parts))
+    for candidate in candidates:
+        try:
+            target = candidate.resolve() if candidate.is_absolute() else (root_resolved / candidate).resolve()
+            target.relative_to(root_resolved)
+        except (OSError, ValueError):
+            continue
+        if target.exists():
+            return target
+    return None
+
+
 def sha256_file(file_path: Path, max_bytes: int | None = None) -> str:
     digest = hashlib.sha256()
     total = 0

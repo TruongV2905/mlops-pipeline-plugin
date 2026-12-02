@@ -69,6 +69,7 @@ export async function createPluginCore(config: PluginConfig): Promise<PluginCore
     ...(directExecutable ? { directExecutable: resolveEnvPath(directExecutable, workspaces.root) } : {}),
     ...(nonEmpty(process.env.PYTHON_EXECUTABLE) ? { processEnvExecutable: resolveEnvPath(process.env.PYTHON_EXECUTABLE!, workspaces.root) } : {}),
     ...(nonEmpty(rootEnv.PYTHON_EXECUTABLE) ? { workspaceEnvExecutable: rootEnv.PYTHON_EXECUTABLE } : {}),
+    healthEnvironment: { ...process.env, ...rootEnv },
   })
   const pythonExecutable = resolvedPython.executable
   const runtimeAgentRole = parseAgentRole(config.runtimeAgentRole ?? nonEmpty(environment.MLOPS_RUNTIME_AGENT_ROLE) ?? 'data-agent')
