@@ -1,0 +1,138 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+from common import ToolError, guard_path, require_env, run, sha256_file
+
+
+def dispatch(_request, data):
+    action = data["action"]
+    if action == "verify_batch":
+        return verify_batch(data)
+    project = get_project(data)
+    if action == "upload":
+        return upload(project, data)
+    if action == "generate_version":
+        return generate_version(project, data)
+    if action == "export_yolo":
+        return export_yolo(project, data)
+    raise ToolError("UNKNOWN_ACTION", f"Unsupported Roboflow action {action}")
+
+
+def get_project(data):
+    try:
+        from roboflow import Roboflow
+    except ImportError as exc:
+        raise ToolError("DEPENDENCY_MISSING", "roboflow is required for cloud dataset actions") from exc
+    config = data["workspaceConfig"].get("roboflow") or {}
+    workspace_id = config.get("workspaceId")
+    project_id = config.get("projectId")
+    if not workspace_id or not project_id:
+        raise ToolError("ROBOFLOW_CONFIG_MISSING", "Roboflow workspaceId/projectId are required in workspace config")
+    try:
+        return Roboflow(api_key=require_env("ROBOFLOW_API_KEY")).workspace(workspace_id).project(project_id)
+    except Exception as exc:
+        raise ToolError("ROBOFLOW_AUTH_FAILED", "Roboflow project could not be initialized", {"error": str(exc)}) from exc
+
+
+def upload(project, data):
+    mapping = []
+    failures = []
+    seen = set()
+    for raw_path in data["imagePaths"]:
+        image = guard_path(data["workspaceRoot"], raw_path)
+        checksum = sha256_file(image, 200 * 1024 * 1024)
+        if checksum in seen:
+            continue
+        seen.add(checksum)
+        try:
+            response = project.upload(str(image), image_id=checksum, batch_name=data["batchId"], num_retry_uploads=2)
+            remote_id = _remote_id(response)
+            mapping.append({"sha256": checksum, "remoteImageId": remote_id, "path": str(image)})
+        except Exception as exc:
+            failures.append({"sha256": checksum, "path": str(image), "error": str(exc)})
+    return {"source": "roboflow-python-sdk", "mapping": mapping, "failures": failures, "complete": not failures}
+
+
+def verify_batch(data):
+    remote_ids = set(data["remoteIds"])
+    evidence_path = data.get("evidencePath")
+    if not evidence_path:
+        return {
+            "verified": False, "source": "manual", "batchId": data["batchId"], "annotated": 0,
+            "unannotated": len(remote_ids), "missingIds": sorted(remote_ids),
+            "reason": "The verified SDK surface does not expose annotation completeness; provide a signed/exported evidence JSON file",
+        }
+    evidence = guard_path(data["workspaceRoot"], evidence_path)
+    try:
+        document = json.loads(evidence.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ToolError("INVALID_VERIFICATION_EVIDENCE", "Evidence file is not valid JSON") from exc
+    if document.get("batchId") != data["batchId"] or not isinstance(document.get("images"), list):
+        raise ToolError("INVALID_VERIFICATION_EVIDENCE", "Evidence batchId/images are invalid")
+    statuses = {str(item.get("remoteImageId")): item.get("annotated") is True for item in document["images"] if isinstance(item, dict)}
+    missing = sorted(remote_ids - statuses.keys())
+    annotated = sorted(item for item in remote_ids if statuses.get(item) is True)
+    unannotated = sorted(item for item in remote_ids if item in statuses and not statuses[item])
+    verified = not missing and not unannotated and len(annotated) == len(remote_ids)
+    return {
+        "verified": verified, "source": "manual_evidence", "batchId": data["batchId"], "annotated": len(annotated),
+        "unannotated": len(unannotated), "missingIds": missing, "evidencePath": str(evidence), "evidenceSha256": sha256_file(evidence),
+    }
+
+
+def generate_version(project, data):
+    evidence = guard_path(data["workspaceRoot"], data["evidencePath"])
+    try:
+        document = json.loads(evidence.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ToolError("INVALID_VERIFICATION_EVIDENCE", "Evidence file is not valid JSON") from exc
+    if document.get("batchId") != data["batchId"] or not isinstance(document.get("expectedRemoteIds"), list) or not isinstance(document.get("images"), list):
+        raise ToolError("INVALID_VERIFICATION_EVIDENCE", "Evidence requires batchId, expectedRemoteIds, and images")
+    expected = {str(item) for item in document["expectedRemoteIds"]}
+    statuses = {str(item.get("remoteImageId")): item.get("annotated") is True for item in document["images"] if isinstance(item, dict)}
+    if not expected or set(statuses) != expected or not all(statuses.values()):
+        raise ToolError("BATCH_NOT_VERIFIED", "Every expected remote image must have explicit annotated=true evidence")
+    try:
+        version = project.generate_version(data["settings"])
+    except Exception as exc:
+        raise ToolError("ROBOFLOW_VERSION_FAILED", "Roboflow dataset version generation failed", {"error": str(exc)}) from exc
+    version_id = getattr(version, "version", None) or getattr(version, "id", None) or _remote_id(version)
+    return {
+        "source": "roboflow-python-sdk", "versionId": str(version_id), "batchId": data["batchId"],
+        "evidenceSha256": sha256_file(evidence), "previousDataRetention": "SDK_PROJECT_VERSION_SEMANTICS_NOT_COUNT_VERIFIED",
+    }
+
+
+def export_yolo(project, data):
+    destination = guard_path(data["workspaceRoot"], data["destination"], mutation=True)
+    if destination.exists() and any(destination.iterdir()):
+        raise ToolError("VERSION_IMMUTABLE", "Export destination already exists and is not empty")
+    destination.mkdir(parents=True, exist_ok=True)
+    version_value = int(data["versionId"]) if str(data["versionId"]).isdigit() else data["versionId"]
+    try:
+        dataset = project.version(version_value).download("yolov11", location=str(destination), overwrite=False)
+    except Exception as exc:
+        raise ToolError("ROBOFLOW_EXPORT_FAILED", "Roboflow YOLO export failed", {"error": str(exc)}) from exc
+    yaml_path = next(destination.rglob("data.yaml"), None)
+    if yaml_path is None:
+        raise ToolError("DATA_YAML_MISSING", "Roboflow export completed without data.yaml")
+    return {"source": "roboflow-python-sdk", "versionId": str(data["versionId"]), "exportPath": str(destination), "dataYaml": str(yaml_path), "datasetLocation": str(getattr(dataset, "location", destination))}
+
+
+def _remote_id(value):
+    if isinstance(value, dict):
+        for key in ("id", "image", "imageId", "success"):
+            if value.get(key) not in (None, True, False):
+                return str(value[key])
+    for key in ("id", "image_id"):
+        item = getattr(value, key, None)
+        if item:
+            return str(item)
+    return None
+
+
+if __name__ == "__main__":
+    run(dispatch)

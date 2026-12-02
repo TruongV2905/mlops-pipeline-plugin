@@ -1,0 +1,18 @@
+let raw = ''
+for await (const chunk of process.stdin) raw += chunk
+const request = JSON.parse(raw)
+const envelope = (type, data) => ({
+  schemaVersion: '1.0', type, workspaceId: request.workspaceId, runId: request.runId,
+  traceId: request.traceId, timestamp: new Date().toISOString(), data,
+})
+if (request.data.action === 'invalid-json') {
+  process.stdout.write('not-json\n')
+} else if (request.data.action === 'no-terminal') {
+  process.stdout.write(`${JSON.stringify(envelope('STAGE_PROGRESS', { ok: true }))}\n`)
+} else if (request.data.action === 'error') {
+  process.stdout.write(`${JSON.stringify(envelope('TOOL_ERROR', { code: 'SIMULATED', simulated: true }))}\n`)
+  process.exitCode = 2
+} else {
+  process.stdout.write(`${JSON.stringify(envelope('STAGE_PROGRESS', { step: 1 }))}\n`)
+  process.stdout.write(`${JSON.stringify(envelope('TOOL_RESULT', { ok: true, source: 'test-fixture' }))}\n`)
+}

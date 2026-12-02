@@ -1,0 +1,30 @@
+.env
+.env.*
+!.env.example
+.venv/
+node_modules/
+dist/
+.npm-cache/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Runtime workspaces and large/sensitive ML artifacts
+workspaces/
+**/images/incoming/*
+**/images/processed/*
+**/images/borderline/*
+**/images/rejected/*
+**/datasets/v*/
+**/models/**/*.pt
+**/runs/*
+**/artifacts/*
+!**/.gitkeep
+
+# Credentials
+*.pem
+*.p12
+*service-account*.json

@@ -1,0 +1,319 @@
+import type { JsonSchema, ToolDefinition } from "./contracts.js";
+
+const object = (
+  properties: Record<string, JsonSchema>,
+  required: string[] = Object.keys(properties),
+): JsonSchema => ({
+  type: "object",
+  properties,
+  required,
+  additionalProperties: false,
+});
+const string = (description?: string): JsonSchema => ({
+  type: "string",
+  minLength: 1,
+  ...(description ? { description } : {}),
+});
+const integer = (minimum = 0, maximum?: number): JsonSchema => ({
+  type: "integer",
+  minimum,
+  ...(maximum === undefined ? {} : { maximum }),
+});
+const boolean: JsonSchema = { type: "boolean" };
+const stringArray: JsonSchema = { type: "array", items: string() };
+const freeObject: JsonSchema = { type: "object", additionalProperties: true };
+
+export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
+  {
+    name: "hello_world",
+    description: "Run the TypeScript-to-Python connectivity smoke test.",
+    script: "tools/hello_world.py",
+    action: "hello_world",
+    inputSchema: object({}, []),
+    allowedAgents: ["data-agent", "trainer-agent", "evaluator-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 10_000,
+  },
+  {
+    name: "scan_images",
+    description:
+      "Scan stable image files and calculate SHA-256 identities without creating duplicate jobs.",
+    script: "tools/scan_images.py",
+    action: "scan_images",
+    inputSchema: object(
+      {
+        source: string("Workspace-local directory"),
+        stableSeconds: integer(0),
+      },
+      ["source"],
+    ),
+    allowedAgents: ["data-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 120_000,
+    pathFields: ["source"],
+  },
+  {
+    name: "drive_list",
+    description: "List Google Drive image files with pagination.",
+    script: "tools/drive_manager.py",
+    action: "list",
+    inputSchema: object({ folderId: string(), pageToken: string() }, [
+      "folderId",
+    ]),
+    allowedAgents: ["data-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 60_000,
+  },
+  {
+    name: "drive_download",
+    description: "Download a Drive file into a guarded workspace path.",
+    script: "tools/drive_manager.py",
+    action: "download",
+    inputSchema: object({ fileId: string(), destination: string() }),
+    allowedAgents: ["data-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 180_000,
+    pathFields: ["destination"],
+    mutation: true,
+  },
+  {
+    name: "drive_upload",
+    description: "Upload a guarded local file to Drive.",
+    script: "tools/drive_manager.py",
+    action: "upload",
+    inputSchema: object({ source: string(), folderId: string() }),
+    allowedAgents: ["data-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 180_000,
+    pathFields: ["source"],
+  },
+  {
+    name: "process_images",
+    description:
+      "Convert supported images to validated JPG while preserving originals.",
+    script: "tools/process_images.py",
+    action: "process",
+    inputSchema: object(
+      { imagePath: string(), destinationDir: string(), maxPixels: integer(1) },
+      ["imagePath", "destinationDir"],
+    ),
+    allowedAgents: ["data-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 120_000,
+    pathFields: ["imagePath", "destinationDir"],
+    mutation: true,
+  },
+  {
+    name: "vision_triage",
+    description:
+      "Triage image quality using Gemini, local rules, or explicit manual fallback.",
+    script: "tools/vision_triage.py",
+    action: "triage",
+    inputSchema: object(
+      {
+        imagePath: string(),
+        provider: { type: "string", enum: ["gemini", "local_rule", "manual"] },
+        context: freeObject,
+      },
+      ["imagePath", "provider", "context"],
+    ),
+    allowedAgents: ["data-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 90_000,
+    pathFields: ["imagePath"],
+  },
+  {
+    name: "roboflow_upload",
+    description:
+      "Upload a deduplicated image batch to the configured Roboflow project.",
+    script: "tools/roboflow_manager.py",
+    action: "upload",
+    inputSchema: object({ imagePaths: stringArray, batchId: string() }),
+    allowedAgents: ["data-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 300_000,
+    pathFields: ["imagePaths"],
+  },
+  {
+    name: "verify_batch",
+    description:
+      "Verify remote annotation state and return evidence for every requested image ID.",
+    script: "tools/roboflow_manager.py",
+    action: "verify_batch",
+    inputSchema: object(
+      { remoteIds: stringArray, batchId: string(), evidencePath: string() },
+      ["remoteIds", "batchId"],
+    ),
+    allowedAgents: ["data-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 120_000,
+    pathFields: ["evidencePath"],
+  },
+  {
+    name: "generate_version",
+    description:
+      "Create a new immutable dataset version after approval and evidence verification.",
+    script: "tools/roboflow_manager.py",
+    action: "generate_version",
+    inputSchema: object({
+      batchId: string(),
+      evidencePath: string(),
+      settings: freeObject,
+    }),
+    allowedAgents: ["data-agent"],
+    approvalPolicy: "dataset-version",
+    timeoutMs: 300_000,
+    pathFields: ["evidencePath"],
+    mutation: true,
+  },
+  {
+    name: "export_yolo",
+    description:
+      "Export an immutable Roboflow version in YOLO format and validate data.yaml.",
+    script: "tools/roboflow_manager.py",
+    action: "export_yolo",
+    inputSchema: object({ versionId: string(), destination: string() }),
+    allowedAgents: ["data-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 600_000,
+    pathFields: ["destination"],
+    mutation: true,
+  },
+  {
+    name: "audit_dataset",
+    description:
+      "Audit YOLO class mapping, labels, boxes, splits, corruption, distribution, and leakage.",
+    script: "tools/audit_dataset.py",
+    action: "audit",
+    inputSchema: object({ datasetPath: string(), goldenPath: string() }, [
+      "datasetPath",
+    ]),
+    allowedAgents: ["data-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 300_000,
+    pathFields: ["datasetPath", "goldenPath"],
+  },
+  {
+    name: "probe_hardware",
+    description:
+      "Probe CPU, RAM, CUDA GPU and VRAM, then return a bounded starting policy.",
+    script: "tools/probe_hardware.py",
+    action: "probe",
+    inputSchema: object({}, []),
+    allowedAgents: ["trainer-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 30_000,
+  },
+  {
+    name: "start_training",
+    description:
+      "Run Ultralytics training with an approved bounded configuration and emit real progress.",
+    script: "tools/train_yolo.py",
+    action: "start",
+    inputSchema: object(
+      { datasetPath: string(), config: freeObject, attempt: integer(0, 2) },
+      ["datasetPath", "config", "attempt"],
+    ),
+    allowedAgents: ["trainer-agent"],
+    approvalPolicy: "start-training",
+    timeoutMs: 24 * 60 * 60_000,
+    pathFields: ["datasetPath"],
+    mutation: true,
+  },
+  {
+    name: "stop_training",
+    description:
+      "Stop the recorded Windows training process tree and confirm termination.",
+    script: "tools/train_yolo.py",
+    action: "stop",
+    inputSchema: object({}, []),
+    allowedAgents: ["trainer-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 30_000,
+  },
+  {
+    name: "read_stderr",
+    description: "Read a redacted bounded training diagnostic tail.",
+    script: "tools/train_yolo.py",
+    action: "read_stderr",
+    inputSchema: object({ maxLines: integer(1, 500) }, []),
+    allowedAgents: ["trainer-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 10_000,
+  },
+  {
+    name: "propose_heal_config",
+    description:
+      "Propose a deterministic bounded retry config only for recognized failures.",
+    script: "tools/train_yolo.py",
+    action: "propose_heal_config",
+    inputSchema: object({
+      errorCode: string(),
+      oldConfig: freeObject,
+      attempts: integer(0, 2),
+    }),
+    allowedAgents: ["trainer-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 10_000,
+  },
+  {
+    name: "eval_golden_set",
+    description:
+      "Evaluate one model against the fixed validated golden manifest.",
+    script: "tools/evaluate_model.py",
+    action: "evaluate",
+    inputSchema: object({
+      modelPath: string(),
+      goldenDataYaml: string(),
+      goldenChecksum: string(),
+      config: freeObject,
+      modelRole: { type: "string", enum: ["baseline", "candidate"] },
+    }),
+    allowedAgents: ["evaluator-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 2 * 60 * 60_000,
+    pathFields: ["modelPath", "goldenDataYaml"],
+  },
+  {
+    name: "compare_models",
+    description:
+      "Compare candidate and baseline evaluated on the same golden set and apply workspace thresholds.",
+    script: "tools/compare_models.py",
+    action: "compare",
+    inputSchema: object(
+      { baseline: freeObject, candidate: freeObject, className: string() },
+      ["baseline", "candidate"],
+    ),
+    allowedAgents: ["evaluator-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 10_000,
+  },
+  {
+    name: "query_run_stats",
+    description:
+      "Read bounded run history and events; arbitrary SQL is not accepted.",
+    script: "@core",
+    action: "query_run_stats",
+    inputSchema: object({ limit: integer(1, 500), includeEvents: boolean }, []),
+    allowedAgents: ["evaluator-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 10_000,
+  },
+  {
+    name: "generate_report",
+    description:
+      "Generate immutable JSON and Markdown evaluation reports without promoting a model.",
+    script: "tools/generate_report.py",
+    action: "generate",
+    inputSchema: object({
+      comparison: freeObject,
+      evaluation: freeObject,
+      destinationDir: string(),
+    }),
+    allowedAgents: ["evaluator-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 30_000,
+    pathFields: ["destinationDir"],
+    mutation: true,
+  },
+] as const;

@@ -1,0 +1,8 @@
+# Replace both placeholders with absolute paths. This is a Cordis composition row,
+# not a guessed standalone manifest.
+- name: '<PLUGIN_ROOT>/dist/src/index.js'
+  config:
+    workspaceRoot: '<WORKSPACE_ROOT>'
+    statePath: '<WORKSPACE_ROOT>/.mlops/state.sqlite'
+    pythonExecutable: '<PLUGIN_ROOT>/.venv/Scripts/python.exe'
+    runtimeAgentRole: 'data-agent'
