@@ -163,12 +163,22 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
             }
             if (definition.action === 'bootstrap_python_env') {
               if (args.confirm !== true) {
-                throw new ValidationError('confirm must be true to create .venv and install requirements.txt')
+                throw new ValidationError('confirm must be true to create .venv and install Python dependencies')
               }
-              const python = bootstrapPythonVirtualEnv({ pluginRoot, workspaceRoot: activeWorkspaceRoot })
+              const profile = args.profile === 'core' ? 'core' : 'full'
+              const timeoutMs = typeof args.timeoutSeconds === 'number'
+                ? args.timeoutSeconds * 1000
+                : definition.timeoutMs
+              const python = await bootstrapPythonVirtualEnv({
+                pluginRoot,
+                workspaceRoot: activeWorkspaceRoot,
+                profile,
+                timeoutMs,
+                ...(exec.signal ? { signal: exec.signal } : {}),
+              })
               core.close()
               core = await initCoreForRoot(activeWorkspaceRoot)
-              return { status: 'READY', workspaceRoot: activeWorkspaceRoot, python }
+              return { status: 'READY', workspaceRoot: activeWorkspaceRoot, profile, timeoutMs, python }
             }
             throw new ValidationError(`Unsupported bootstrap action ${definition.action}`)
           }

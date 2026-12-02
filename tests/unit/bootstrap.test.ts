@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { mountDshTools, type DshContext } from '../../src/adapters/dsh.js'
-import { Config, resolvePythonExecutableInfo } from '../../src/index.js'
+import { Config, resolvePythonExecutableInfo, runBoundedCommand } from '../../src/index.js'
 import { GuardrailError, ValidationError } from '../../src/errors.js'
 
 interface RegisteredTool {
@@ -157,4 +157,15 @@ test('resolvePythonExecutableInfo auto-detects workspace .venv before plugin .ve
   })
   assert.equal(detected.executable, venvPy)
   assert.equal(detected.source, 'workspace-venv')
+})
+
+test('runBoundedCommand terminates hanging subprocesses on timeout and AbortSignal', async () => {
+  const timedOut = await runBoundedCommand(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], 150)
+  assert.equal(timedOut.timedOut, true)
+  assert.equal(timedOut.cancelled, false)
+
+  const controller = new AbortController()
+  setTimeout(() => controller.abort(), 80)
+  const cancelled = await runBoundedCommand(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], 10_000, controller.signal)
+  assert.equal(cancelled.cancelled, true)
 })

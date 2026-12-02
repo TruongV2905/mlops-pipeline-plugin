@@ -172,11 +172,24 @@ function parseEvent(line: string, expected: PythonToolRequest): EventEnvelope {
   return item as unknown as EventEnvelope
 }
 
-function killProcessTree(child: ChildProcessWithoutNullStreams): void {
+export function killProcessTree(child: { pid?: number | undefined; killed?: boolean; kill: (signal?: NodeJS.Signals) => boolean }): void {
   if (!child.pid || child.killed) return
   if (process.platform === 'win32') {
-    const killer = spawn('taskkill.exe', ['/pid', String(child.pid), '/T', '/F'], { shell: false, windowsHide: true, stdio: 'ignore' })
-    killer.unref()
+    let killer: ReturnType<typeof spawn> | undefined
+    try {
+      killer = spawn('taskkill.exe', ['/pid', String(child.pid), '/T', '/F'], { shell: false, windowsHide: true, stdio: 'ignore' })
+      killer.on('error', () => {
+        try { child.kill('SIGKILL') } catch {}
+      })
+      killer.on('close', (code) => {
+        if (code !== 0 && !child.killed) {
+          try { child.kill('SIGKILL') } catch {}
+        }
+      })
+      killer.unref()
+    } catch {
+      try { child.kill('SIGKILL') } catch {}
+    }
   } else {
     try { process.kill(-child.pid, 'SIGTERM') } catch { child.kill('SIGTERM') }
   }

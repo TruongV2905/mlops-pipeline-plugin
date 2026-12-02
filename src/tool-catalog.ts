@@ -75,7 +75,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     inputSchema: object(
       {
         workspaceId: string("Workspace identifier without path separators"),
-        domain: string("Domain label (e.g. ganoderma-growth-stage, oyster-mushroom, defect-inspection)"),
+        domain: string("Domain label (e.g. oyster-mushroom, crop-disease, defect-inspection)"),
         classes: stringArray,
         mode: { type: "string", enum: ["local", "cloud"] },
         automationEnabled: boolean,
@@ -119,11 +119,18 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: "bootstrap_python_env",
     description:
-      "Create workspace .venv and install plugin requirements.txt when confirmed explicitly by the user.",
+      "Create workspace .venv and install Python dependencies with bounded timeout (use profile='core' for fast setup without PyTorch/Ultralytics, or 'full' for training).",
     script: "@core",
     action: "bootstrap_python_env",
     scope: "bootstrap",
-    inputSchema: object({ confirm: boolean }, ["confirm"]),
+    inputSchema: object(
+      {
+        confirm: boolean,
+        profile: { type: "string", enum: ["core", "full"] },
+        timeoutSeconds: integer(30, 1800),
+      },
+      ["confirm"],
+    ),
     allowedAgents: ["data-agent", "trainer-agent", "evaluator-agent"],
     approvalPolicy: "never",
     timeoutMs: 600_000,

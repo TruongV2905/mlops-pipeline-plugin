@@ -1,11 +1,29 @@
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { accessSync, constants as fsConstants, existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { loadEnvFile } from './env-file.js'
 import { GuardrailError, PluginError, ValidationError } from './errors.js'
+import { killProcessTree } from './python-runner.js'
+import { redactText } from './redaction.js'
 import { WorkspaceRegistry } from './workspace.js'
+
+const CORE_PYTHON_PACKAGES = [
+  'Pillow==13.0.0',
+  'pillow-heif==1.9.0',
+  'google-genai==3.6.1',
+  'google-api-python-client==2.202.0',
+  'google-auth==2.63.1',
+  'roboflow==1.7.4',
+  'psutil==7.1.3',
+  'PyYAML==6.0.3',
+] as const
+
+const FULL_PYTHON_PACKAGES = [
+  ...CORE_PYTHON_PACKAGES,
+  'ultralytics==8.4.224',
+] as const
 
 export interface BootstrapConfigRecord {
   workspaceRoot: string
@@ -152,7 +170,13 @@ export function resolvePythonExecutableInfo(options: {
 }
 
 export function probePython(executable: string, pluginRoot: string): Omit<PythonProbeResult, 'source'> {
-  const ver = spawnSync(executable, ['--version'], { encoding: 'utf8', shell: false, windowsHide: true, timeout: 5_000 })
+  const ver = spawnSync(executable, ['--version'], {
+    encoding: 'utf8',
+    shell: false,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 5_000,
+  })
   if (ver.status !== 0) {
     return { executable, available: false }
   }
@@ -161,7 +185,13 @@ export function probePython(executable: string, pluginRoot: string): Omit<Python
   if (!existsSync(healthScript)) {
     return { executable, available: true, version }
   }
-  const hc = spawnSync(executable, [healthScript], { encoding: 'utf8', shell: false, windowsHide: true, timeout: 10_000 })
+  const hc = spawnSync(executable, [healthScript], {
+    encoding: 'utf8',
+    shell: false,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 10_000,
+  })
   if (hc.status === 0 && hc.stdout) {
     try {
       const healthCheck = JSON.parse(hc.stdout) as Record<string, unknown>
@@ -293,17 +323,19 @@ export async function getOnboardingStatus(options: {
   }
 }
 
-export function bootstrapPythonVirtualEnv(options: {
+export async function bootstrapPythonVirtualEnv(options: {
   pluginRoot: string
   workspaceRoot: string
   basePython?: string
-}): PythonProbeResult {
+  profile?: 'core' | 'full'
+  timeoutMs?: number
+  signal?: AbortSignal
+}): Promise<PythonProbeResult> {
   const targetVenv = path.join(options.workspaceRoot, '.venv')
   const venvPython = venvPythonPath(options.workspaceRoot)
   const reqPath = path.join(options.pluginRoot, 'requirements.txt')
-  if (!existsSync(reqPath)) {
-    throw new PluginError('REQUIREMENTS_MISSING', 'Plugin requirements.txt was not found')
-  }
+  const profile = options.profile ?? 'full'
+  const timeoutMs = Math.max(30_000, Math.min(options.timeoutMs ?? 600_000, 1_800_000))
 
   const base = options.basePython
     ?? resolvePythonExecutableInfo({
@@ -311,31 +343,160 @@ export function bootstrapPythonVirtualEnv(options: {
       ...(process.env.PYTHON_EXECUTABLE ? { processEnvExecutable: process.env.PYTHON_EXECUTABLE } : {}),
     })
   const baseExec = typeof base === 'string' ? base : base.executable
+  if (typeof base !== 'string' && !base.available) {
+    throw new PluginError('PYTHON_NOT_FOUND', `No Python >= 3.11 interpreter found (probed ${baseExec})`)
+  }
 
   if (!existsSync(venvPython)) {
-    const createVenv = spawnSync(baseExec, ['-m', 'venv', targetVenv], {
-      encoding: 'utf8',
-      shell: false,
-      windowsHide: true,
-      timeout: 120_000,
-    })
-    if (createVenv.status !== 0) {
-      throw new PluginError('PYTHON_BOOTSTRAP_FAILED', `Failed to create virtualenv: ${(createVenv.stderr || createVenv.stdout || '').trim()}`)
+    const venvRes = await runBoundedCommand(baseExec, ['-m', 'venv', targetVenv], 120_000, options.signal)
+    if (venvRes.exitCode !== 0) {
+      throw new PluginError('PYTHON_BOOTSTRAP_FAILED', formatCommandFailure('Failed to create virtualenv', venvRes))
     }
   }
 
-  const install = spawnSync(venvPython, ['-m', 'pip', 'install', '-r', reqPath], {
-    encoding: 'utf8',
-    shell: false,
-    windowsHide: true,
-    timeout: 600_000,
-  })
-  if (install.status !== 0) {
-    throw new PluginError('PYTHON_BOOTSTRAP_FAILED', `Failed to install requirements: ${(install.stderr || install.stdout || '').trim()}`)
+  const pipCheck = await runBoundedCommand(venvPython, ['-m', 'pip', '--version'], 20_000, options.signal)
+  if (pipCheck.exitCode !== 0) {
+    const ensure = await runBoundedCommand(venvPython, ['-m', 'ensurepip', '--upgrade'], 120_000, options.signal)
+    if (ensure.exitCode !== 0) {
+      throw new PluginError('PYTHON_BOOTSTRAP_FAILED', formatCommandFailure('Failed to initialize pip in .venv', ensure))
+    }
+  }
+
+  const installArgs = profile === 'full' && existsSync(reqPath)
+    ? ['-m', 'pip', 'install', '--no-input', '--disable-pip-version-check', '--progress-bar', 'off', '-r', reqPath]
+    : ['-m', 'pip', 'install', '--no-input', '--disable-pip-version-check', '--progress-bar', 'off', ...(profile === 'full' ? FULL_PYTHON_PACKAGES : CORE_PYTHON_PACKAGES)]
+
+  const installRes = await runBoundedCommand(venvPython, installArgs, timeoutMs, options.signal)
+  if (installRes.exitCode !== 0) {
+    const hint = profile === 'full'
+      ? ' (Tip: retry with profile="core" for lightweight packages first, or increase timeoutSeconds)'
+      : ''
+    throw new PluginError('PYTHON_BOOTSTRAP_FAILED', `${formatCommandFailure('Failed to install Python dependencies', installRes)}${hint}`)
   }
 
   const probe = probePython(venvPython, options.pluginRoot)
   return { ...probe, source: 'workspace-venv' }
+}
+
+interface BoundedCommandOutcome {
+  exitCode: number | null
+  signal: NodeJS.Signals | null
+  stdout: string
+  stderr: string
+  timedOut: boolean
+  cancelled: boolean
+  errorMessage?: string
+}
+
+export async function runBoundedCommand(
+  executable: string,
+  args: readonly string[],
+  timeoutMs: number,
+  abortSignal?: AbortSignal,
+): Promise<BoundedCommandOutcome> {
+  if (abortSignal?.aborted) {
+    return { exitCode: null, signal: null, stdout: '', stderr: '', timedOut: false, cancelled: true, errorMessage: 'Operation was cancelled' }
+  }
+  return new Promise((resolve) => {
+    let stdout = ''
+    let stderr = ''
+    let timedOut = false
+    let cancelled = false
+    let settled = false
+    const maxBytes = 64 * 1024
+
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn(executable, [...args], {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, PIP_DISABLE_PIP_VERSION_CHECK: '1', PYTHONUNBUFFERED: '1' },
+      })
+    } catch (error) {
+      resolve({
+        exitCode: null,
+        signal: null,
+        stdout: '',
+        stderr: '',
+        timedOut: false,
+        cancelled: false,
+        errorMessage: error instanceof Error ? error.message : String(error),
+      })
+      return
+    }
+
+    const terminate = () => {
+      killProcessTree(child)
+      const forceTimer = setTimeout(() => {
+        if (!settled) {
+          try { child.kill('SIGKILL') } catch {}
+          child.stdout?.destroy()
+          child.stderr?.destroy()
+        }
+      }, 1_000)
+      forceTimer.unref()
+    }
+    const timer = setTimeout(() => {
+      timedOut = true
+      terminate()
+    }, timeoutMs)
+    const onAbort = () => {
+      cancelled = true
+      terminate()
+    }
+    abortSignal?.addEventListener('abort', onAbort, { once: true })
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdout = appendTail(stdout, chunk.toString('utf8'), maxBytes)
+    })
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr = appendTail(stderr, chunk.toString('utf8'), maxBytes)
+    })
+    child.on('error', (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      abortSignal?.removeEventListener('abort', onAbort)
+      resolve({
+        exitCode: null,
+        signal: null,
+        stdout: redactText(stdout),
+        stderr: redactText(stderr),
+        timedOut,
+        cancelled,
+        errorMessage: error.message,
+      })
+    })
+    child.on('close', (exitCode, signal) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      abortSignal?.removeEventListener('abort', onAbort)
+      resolve({
+        exitCode,
+        signal,
+        stdout: redactText(stdout),
+        stderr: redactText(stderr),
+        timedOut,
+        cancelled,
+      })
+    })
+  })
+}
+
+function appendTail(current: string, chunk: string, maxChars: number): string {
+  const combined = current + chunk
+  return combined.length > maxChars ? combined.slice(-maxChars) : combined
+}
+
+function formatCommandFailure(prefix: string, outcome: BoundedCommandOutcome): string {
+  if (outcome.timedOut) return `${prefix}: command timed out and process tree was terminated`
+  if (outcome.cancelled) return `${prefix}: command was cancelled`
+  if (outcome.errorMessage) return `${prefix}: ${outcome.errorMessage}`
+  const detail = (outcome.stderr || outcome.stdout).trim().split(/\r?\n/).slice(-12).join(' | ')
+  const codePart = `exitCode=${String(outcome.exitCode)}${outcome.signal ? ` signal=${outcome.signal}` : ''}`
+  return detail ? `${prefix} (${codePart}): ${detail}` : `${prefix} (${codePart})`
 }
 
 export function isWritableDirectory(dirPath: string): boolean {
