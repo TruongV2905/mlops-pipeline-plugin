@@ -25,6 +25,110 @@ const freeObject: JsonSchema = { type: "object", additionalProperties: true };
 
 export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
+    name: "mlops_onboarding_status",
+    description:
+      "Check workspaceRoot readiness, Python environment, dependencies, and discovered workspaces without exposing secrets.",
+    script: "@core",
+    action: "mlops_onboarding_status",
+    scope: "bootstrap",
+    inputSchema: object({}, []),
+    allowedAgents: ["data-agent", "trainer-agent", "evaluator-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 15_000,
+  },
+  {
+    name: "configure_workspace_root",
+    description:
+      "Set and persist the root directory for MLOps workspaces when not locked by host configuration.",
+    script: "@core",
+    action: "configure_workspace_root",
+    scope: "bootstrap",
+    inputSchema: object(
+      {
+        workspaceRoot: string("Absolute path for the MLOps workspace root directory"),
+      },
+      ["workspaceRoot"],
+    ),
+    allowedAgents: ["data-agent", "trainer-agent", "evaluator-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 15_000,
+  },
+  {
+    name: "list_workspaces",
+    description:
+      "List all workspaces under the active workspaceRoot with domain, classes, mode, and .env configuration flags.",
+    script: "@core",
+    action: "list_workspaces",
+    scope: "bootstrap",
+    inputSchema: object({}, []),
+    allowedAgents: ["data-agent", "trainer-agent", "evaluator-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 15_000,
+  },
+  {
+    name: "init_workspace",
+    description:
+      "Create a complete workspace folder layout, config.yaml, AGENTS.md, and .env template for any detection domain.",
+    script: "@core",
+    action: "init_workspace",
+    scope: "bootstrap",
+    inputSchema: object(
+      {
+        workspaceId: string("Workspace identifier without path separators"),
+        domain: string("Domain label (e.g. ganoderma-growth-stage, oyster-mushroom, defect-inspection)"),
+        classes: stringArray,
+        mode: { type: "string", enum: ["local", "cloud"] },
+        automationEnabled: boolean,
+        driveFolderId: string(),
+        roboflowWorkspaceId: string(),
+        roboflowProjectId: string(),
+        minMap50: { type: "number", minimum: 0, maximum: 1 },
+        minRecallByClass: freeObject,
+        allowCpu: boolean,
+        maxEpochs: integer(1),
+        maxBatch: integer(1),
+        maxImageSize: integer(64),
+        minSamplesPerClass: integer(0),
+        negativeImagesAllowed: boolean,
+      },
+      ["workspaceId"],
+    ),
+    allowedAgents: ["data-agent", "trainer-agent", "evaluator-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 30_000,
+  },
+  {
+    name: "create_run",
+    description:
+      "Create a new tracked pipeline run inside a registered workspace.",
+    script: "@core",
+    action: "create_run",
+    scope: "bootstrap",
+    inputSchema: object(
+      {
+        workspaceId: string("Registered workspace identifier"),
+        runId: string("Optional custom run identifier"),
+        decisionSummary: string("Optional summary note for the run"),
+      },
+      ["workspaceId"],
+    ),
+    allowedAgents: ["data-agent", "trainer-agent", "evaluator-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 10_000,
+  },
+  {
+    name: "bootstrap_python_env",
+    description:
+      "Create workspace .venv and install plugin requirements.txt when confirmed explicitly by the user.",
+    script: "@core",
+    action: "bootstrap_python_env",
+    scope: "bootstrap",
+    inputSchema: object({ confirm: boolean }, ["confirm"]),
+    allowedAgents: ["data-agent", "trainer-agent", "evaluator-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 600_000,
+  },
+  {
     name: "hello_world",
     description: "Run the TypeScript-to-Python connectivity smoke test.",
     script: "tools/hello_world.py",

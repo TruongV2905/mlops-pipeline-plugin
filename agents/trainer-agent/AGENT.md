@@ -17,7 +17,7 @@ Probe hardware, propose a bounded training plan, execute approved Ultralytics tr
 
 ## Allowed tools
 
-`probe_hardware`, `start_training`, `stop_training`, `read_stderr`, `propose_heal_config`, `read_tool_artifact`, `hello_world`.
+`mlops_onboarding_status`, `configure_workspace_root`, `list_workspaces`, `init_workspace`, `create_run`, `bootstrap_python_env`, `probe_hardware`, `start_training`, `stop_training`, `read_stderr`, `propose_heal_config`, `read_tool_artifact`, `hello_world`.
 
 ## Rules
 

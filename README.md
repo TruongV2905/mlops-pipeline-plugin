@@ -159,6 +159,7 @@ Catalog/schema runtime xuất bởi `core.registry.list()` và định nghĩa �
 - Data: `scan_images`, `drive_list`, `drive_download`, `drive_upload`, `process_images`, `vision_triage`, `roboflow_upload`, `verify_batch`, `generate_version`, `export_yolo`, `audit_dataset`.
 - Trainer: `probe_hardware`, `start_training`, `stop_training`, `read_stderr`, `propose_heal_config`.
 - Evaluator: `eval_golden_set`, `compare_models`, `query_run_stats`, `generate_report`.
+- Onboarding & Quản lý workspace (zero-CLI): `mlops_onboarding_status`, `configure_workspace_root`, `list_workspaces`, `init_workspace`, `create_run`, `bootstrap_python_env`.
 - Chung / Smoke / Artifact: `hello_world`, `read_tool_artifact`.
 
 `query_run_stats` chỉ nhận filter/limit, không nhận SQL. Training ghi candidate vào run directory. Evaluation chỉ trả recommendation; không code path nào promote hoặc overwrite production.
@@ -194,9 +195,15 @@ node scripts/benchmark-tokens.mjs
 
 Xem chi tiết tại `docs/token-optimization/audit.md`, `implementation.md`, `benchmark.md` và `checklist.md`.
 
-## Tích hợp DeepSeek Harness
+## Tích hợp DeepSeek Harness (Install → Configure → Enable → Use)
 
-Repository là một DSH Bundle: `package.json` khai báo `dsh.bundle` và `cordis.patch.yml` mount plugin bằng package name. Bundle được cài ở trạng thái tắt để không lỗi khi máy đích chưa chọn workspace.
+Repository là một DSH Bundle: `package.json` khai báo `dsh.bundle` và `cordis.patch.yml` mount plugin bằng package name. Plugin hỗ trợ bật ngay cả khi chưa cấu hình `workspaceRoot` (không còn lỗi `$.workspaceRoot missing required value` khi bấm Enable trên DSH UI):
+
+1. **Install & Enable:** Cài qua DSH Plugins UI hoặc CLI `dsh plugin --profile web add github:TruongV2905/mlops-pipeline-plugin#<commit-sha>`, sau đó bật component trên DSH UI.
+2. **Configure (không cần Developer CLI):**
+   - Cách A (UI/Chat): gọi `mlops_onboarding_status` → `configure_workspace_root` (ví dụ `D:\AI_Thuc_Chien`) → `init_workspace` (tạo khung dự án, `config.yaml`, `AGENTS.md`, `.env`) → tùy chọn `bootstrap_python_env({ confirm: true })` nếu chưa có `.venv` Python.
+   - Cách B (Admin lock): đặt sẵn `workspaceRoot` trong DSH `cordis.yml` hoặc biến môi trường `MLOPS_WORKSPACE_ROOT` (khi đã lock, `configure_workspace_root` không thể ghi đè).
+3. **Use:** Gọi `create_run` để tạo run rồi chạy các tool theo role (`hello_world`, `scan_images`, `vision_triage`, v.v.). Python executable tự động dò theo thứ tự: direct config → `process.env.PYTHON_EXECUTABLE` → `<workspaceRoot>/.env` → `<workspaceRoot>/.venv` → `<pluginRoot>/.venv` → `py`/`python`.
 
 Trên máy đã cài DSH, nên pin đúng commit thay vì cài trực tiếp nhánh đang thay đổi:
 
@@ -208,7 +215,7 @@ dsh --profile web
 
 Git install nhận source nên chạy script `prepare` để build TypeScript. Với pnpm 10 trở lên, lần cài đầu có thể bị chặn và in hướng dẫn `allowBuilds`; chỉ cho phép build sau khi đã kiểm tra source, rồi chạy lại lệnh add. Sau khi add/update/remove bundle, restart profile.
 
-Sau khi cài, mở Plugins UI, chọn `mlops-pipeline-plugin`, nhập `workspaceRoot` bằng đường dẫn tuyệt đối, lưu cấu hình rồi bật plugin. Plugin sẽ đọc `<workspaceRoot>/.env`; không cần đặt `WORKSPACE_ROOT` trong file này:
+Nếu cấu hình bằng `cordis.yml` / `.env`, đặt `workspaceRoot` và optional `.env` tại `<workspaceRoot>/.env` (không cần đặt `WORKSPACE_ROOT` trong file `.env`):
 
 ```dotenv
 MLOPS_STATE_PATH=.mlops/state.sqlite

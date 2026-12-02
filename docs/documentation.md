@@ -466,12 +466,13 @@ dsh --profile web
 
 Nếu pnpm chặn script `prepare` của Git dependency, đọc package key mà DSH/pnpm in ra, chỉ thêm package đó vào `allowBuilds` sau khi kiểm tra source, rồi chạy lại lệnh cài. Restart profile sau khi thay đổi bundle.
 
-Trong Plugins UI:
+Trong DSH (mô hình Install → Configure → Enable → Use):
 
-1. Mở `mlops-pipeline-plugin`.
-2. Nhập đường dẫn tuyệt đối vào `workspaceRoot`, ví dụ `C:/mlops-workspaces`.
-3. Có thể để trống `statePath`, `pythonExecutable` và `runtimeAgentRole` nếu đã khai báo trong `<workspaceRoot>/.env`.
-4. Lưu rồi bật component.
+1. Cài `mlops-pipeline-plugin` từ DSH UI hoặc `dsh plugin --profile web add ...`.
+2. Bật component (không còn bị chặn bởi `workspaceRoot` bắt buộc lúc mới cài).
+3. Nếu chưa cấu hình `workspaceRoot` trong `cordis.yml` / `MLOPS_WORKSPACE_ROOT`, người dùng gọi lần lượt các tool onboarding ngay trong DSH chat mà không cần CLI: `mlops_onboarding_status` → `configure_workspace_root` → `init_workspace` → (tùy chọn) `bootstrap_python_env({ confirm: true })` → `create_run`.
+4. Nếu admin đã khóa `workspaceRoot` qua DSH `cordis.yml` hoặc `MLOPS_WORKSPACE_ROOT`, `configure_workspace_root` sẽ bị từ chối (`WORKSPACE_ROOT_LOCKED`).
+5. Có thể để trống `statePath`, `pythonExecutable` và `runtimeAgentRole`: Python tự động dò `<workspaceRoot>/.venv` hoặc `<pluginRoot>/.venv` trước khi fallback sang `py`/`python`.
 
 Để nạp build local bằng patch thay vì cài bundle, dùng cấu hình:
 

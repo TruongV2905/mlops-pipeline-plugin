@@ -3,7 +3,7 @@ import { estimateJsonTokens } from './estimation.js'
 import type { SelectedToolDescriptor, ToolSelectionResult } from './types.js'
 
 const STAGE_TOOLS: Record<RunStage, readonly string[]> = {
-  DISCOVERED: ['scan_images', 'drive_list', 'drive_download', 'hello_world'],
+  DISCOVERED: ['mlops_onboarding_status', 'list_workspaces', 'init_workspace', 'create_run', 'scan_images', 'drive_list', 'drive_download', 'hello_world'],
   PREPROCESSING: ['scan_images', 'process_images', 'drive_download', 'hello_world'],
   TRIAGING: ['vision_triage', 'process_images', 'read_tool_artifact', 'hello_world'],
   WAITING_ANNOTATION: ['roboflow_upload', 'verify_batch', 'drive_upload', 'read_tool_artifact'],

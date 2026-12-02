@@ -2,6 +2,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import Schema from '@deepseek-ai/schemastery'
 import { ApprovalGate } from '../guardrails/approval_gate.js'
+import { resolvePythonExecutableInfo } from './bootstrap.js'
 import { EventBus } from './events.js'
 import { filterNonEmptyEnv, loadEnvFile, resolveEnvPath, resolveEnvPaths } from './env-file.js'
 import { ValidationError } from './errors.js'
@@ -19,19 +20,21 @@ export const inject = ['tools']
 export const integrationStatus = 'CORE_READY_DSH_RUNTIME_UNVERIFIED' as const
 
 export interface PluginConfig {
-  workspaceRoot: string
+  workspaceRoot?: string
   statePath?: string
   pythonExecutable?: string
   pluginRoot?: string
   runtimeAgentRole?: AgentId
+  bootstrapPath?: string
 }
 
 export const Config: Schema<PluginConfig> = Schema.object({
-  workspaceRoot: Schema.string().required(),
-  statePath: Schema.string(),
-  pythonExecutable: Schema.string(),
-  pluginRoot: Schema.string(),
-  runtimeAgentRole: Schema.union(['data-agent', 'trainer-agent', 'evaluator-agent']),
+  workspaceRoot: Schema.string().description('Root folder containing MLOps workspaces (optional at install; can be set via MLOPS_WORKSPACE_ROOT or onboarding tool)'),
+  statePath: Schema.string().description('SQLite state path relative to workspaceRoot (default: .mlops/state.sqlite)'),
+  pythonExecutable: Schema.string().description('Python >= 3.11 executable path (auto-detects .venv or py if omitted)'),
+  pluginRoot: Schema.string().description('Override plugin root directory (optional)'),
+  runtimeAgentRole: Schema.union(['data-agent', 'trainer-agent', 'evaluator-agent']).description('Trusted agent role for this mount (defaults to MLOPS_RUNTIME_AGENT_ROLE or data-agent)'),
+  bootstrapPath: Schema.string().description('Optional bootstrap config path override'),
 })
 
 export interface PluginCore {
@@ -48,10 +51,11 @@ export interface PluginCore {
 }
 
 export async function createPluginCore(config: PluginConfig): Promise<PluginCore> {
-  if (!config || typeof config.workspaceRoot !== 'string' || config.workspaceRoot.trim().length === 0) {
+  const configuredRoot = nonEmpty(config?.workspaceRoot) ?? nonEmpty(process.env.MLOPS_WORKSPACE_ROOT) ?? nonEmpty(process.env.WORKSPACE_ROOT)
+  if (!configuredRoot) {
     throw new Error('mlops-pipeline requires config.workspaceRoot; it is never inferred from a hardcoded path')
   }
-  const workspaceRoot = path.resolve(config.workspaceRoot.trim())
+  const workspaceRoot = path.resolve(configuredRoot)
   const workspaces = await WorkspaceRegistry.create(workspaceRoot)
   const rootEnv = resolveEnvPaths(filterNonEmptyEnv(await loadEnvFile(path.join(workspaces.root, '.env'))), workspaces.root)
   const environment = { ...rootEnv, ...process.env }
@@ -59,8 +63,14 @@ export async function createPluginCore(config: PluginConfig): Promise<PluginCore
   const statePath = configuredState === ':memory:' ? configuredState : path.resolve(workspaces.root, configuredState)
   const pluginRoot = path.resolve(config.pluginRoot ?? defaultPluginRoot())
   const directExecutable = nonEmpty(config.pythonExecutable)
-  const configuredExecutable = directExecutable ?? nonEmpty(environment.PYTHON_EXECUTABLE)
-  const pythonExecutable = configuredExecutable ? resolveEnvPath(configuredExecutable, workspaces.root) : undefined
+  const resolvedPython = resolvePythonExecutableInfo({
+    pluginRoot,
+    workspaceRoot: workspaces.root,
+    ...(directExecutable ? { directExecutable: resolveEnvPath(directExecutable, workspaces.root) } : {}),
+    ...(nonEmpty(process.env.PYTHON_EXECUTABLE) ? { processEnvExecutable: resolveEnvPath(process.env.PYTHON_EXECUTABLE!, workspaces.root) } : {}),
+    ...(nonEmpty(rootEnv.PYTHON_EXECUTABLE) ? { workspaceEnvExecutable: rootEnv.PYTHON_EXECUTABLE } : {}),
+  })
+  const pythonExecutable = resolvedPython.executable
   const runtimeAgentRole = parseAgentRole(config.runtimeAgentRole ?? nonEmpty(environment.MLOPS_RUNTIME_AGENT_ROLE) ?? 'data-agent')
   const store = new StateStore(statePath)
   const events = new EventBus(store)
@@ -77,7 +87,7 @@ export async function createPluginCore(config: PluginConfig): Promise<PluginCore
   return { workspaces, store, events, approvals, runner, registry, orchestrator, tokenManagement, runtimeAgentRole, close: () => store.close() }
 }
 
-export async function apply(ctx: DshContext, config: PluginConfig): Promise<void> {
+export async function apply(ctx: DshContext, config: PluginConfig = {}): Promise<void> {
   const { mountDshTools } = await import('./adapters/dsh.js')
   await mountDshTools(ctx, config)
 }
@@ -99,4 +109,5 @@ export * from './contracts.js'
 export * from './errors.js'
 export * from './tool-catalog.js'
 export * from './token-management/index.js'
+export * from './bootstrap.js'
 export { initWorkspace, resolveTokenManagementConfig, DEFAULT_TOKEN_MANAGEMENT_CONFIG, type InitWorkspaceOptions, type InitWorkspaceResult } from './workspace.js'

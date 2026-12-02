@@ -202,6 +202,7 @@ export interface ToolDefinition {
   allowedAgents: AgentId[]
   approvalPolicy: ApprovalPolicy
   timeoutMs: number
+  scope?: 'run' | 'bootstrap'
   pathFields?: string[]
   mutation?: boolean
 }
