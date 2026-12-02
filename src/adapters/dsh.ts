@@ -10,15 +10,15 @@ import {
   saveBootstrapRuntimeRole,
   saveBootstrapWorkspaceRoot,
 } from '../bootstrap.js'
-import type { AgentId, JsonObject, JsonSchema, JsonValue, RuntimeRoleMode, WorkspaceMode } from '../contracts.js'
+import type { AgentId, JsonObject, JsonSchema, JsonValue, RunStage, RuntimeRoleMode, WorkspaceMode } from '../contracts.js'
 import { filterNonEmptyEnv, loadEnvFile } from '../env-file.js'
 import { GuardrailError, ValidationError } from '../errors.js'
 import type { PluginCore, PluginConfig } from '../index.js'
 import { createPluginCore } from '../index.js'
 import { validateSchema } from '../schema-validator.js'
 import { TOOL_DEFINITIONS } from '../tool-catalog.js'
-import { compactToolOutput } from '../token-management/index.js'
-import { initWorkspace, type InitWorkspaceOptions } from '../workspace.js'
+import { compactToolOutput, renderContextBundlePrompt } from '../token-management/index.js'
+import { initWorkspace, resolveTokenManagementConfig, type InitWorkspaceOptions } from '../workspace.js'
 
 interface DshToolExecution { signal?: AbortSignal }
 interface DshToolsService {
@@ -42,12 +42,22 @@ interface DshCommandsService {
     handler: (invocation: { rawInput?: string }) => DshCommandResult | Promise<DshCommandResult>
   }): () => void
 }
+interface DshSystemPromptService {
+  section(definition: {
+    name: string
+    order?: number
+    content: string
+  }): () => void
+}
 export type DshInjectHandle = (() => void) | { dispose?: () => void } | void
+export type DshPreToolDecision = { kind: 'allow' | 'deny'; reason?: string } | undefined
 
 export interface DshContext {
   tools: DshToolsService
   commands?: DshCommandsService
+  systemPrompt?: DshSystemPromptService
   inject?: (services: string[], callback: (ctx: DshContext) => void) => DshInjectHandle
+  on?: (event: string, listener: (...args: unknown[]) => unknown) => () => void
   effect?: (factory: () => void | (() => void) | Promise<() => void>) => void
 }
 
@@ -105,7 +115,11 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
   }
 
   const toolDisposers: Array<() => void> = []
-  const commandDisposers: Array<() => void> = []
+  const auxDisposers: Array<() => void> = []
+  let activeSystemPromptService: DshSystemPromptService | undefined
+  let systemPromptSectionDisposer: (() => void) | undefined
+  let activeContextWorkspaceId: string | undefined
+  let activeContextRunId: string | undefined
 
   const buildOnboardingPayload = (status: Awaited<ReturnType<typeof getOnboardingStatus>>) => ({
     ...status,
@@ -118,6 +132,35 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
       tokenOptimization: path.join(pluginRoot, 'docs', 'token-optimization', 'checklist.md'),
     },
   })
+
+  const refreshRuntimeSystemPrompt = async () => {
+    if (!activeSystemPromptService?.section) return
+    let content = buildFallbackRuntimePrompt(pluginRoot, activeWorkspaceRoot, activeRoleMode, roleLocked)
+    if (core && activeContextWorkspaceId) {
+      try {
+        const ws = await core.workspaces.resolve(activeContextWorkspaceId)
+        const run = activeContextRunId ? core.store.getRun(activeContextWorkspaceId, activeContextRunId) : undefined
+        const stage: RunStage = run?.stage ?? 'DISCOVERED'
+        const effectiveRole: AgentId = activeRoleMode === 'all' ? roleForStage(stage) : activeRoleMode
+        const tmConfig = resolveTokenManagementConfig(ws.config)
+        const bundle = await core.tokenManagement.context.buildContext(
+          ws,
+          effectiveRole,
+          stage,
+          tmConfig.context.maxContextTokens,
+        )
+        content = `${renderContextBundlePrompt(bundle)}\n\n${buildGuardrailNotice(pluginRoot, activeRoleMode, roleLocked, run?.runId)}`
+      } catch {
+        // Keep compact fallback prompt when workspace/run context is not initialized yet.
+      }
+    }
+    systemPromptSectionDisposer?.()
+    systemPromptSectionDisposer = activeSystemPromptService.section({
+      name: 'mlops-pipeline-context',
+      order: 90,
+      content,
+    })
+  }
 
   const disposeRoleTools = () => {
     for (const dispose of toolDisposers.splice(0)) dispose()
@@ -135,6 +178,7 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
       core = await initCoreForRoot(activeWorkspaceRoot, nextRole)
     }
     const registeredTools = registerToolsForMode(activeRoleMode)
+    await refreshRuntimeSystemPrompt()
     return {
       previousRole,
       activeRole: activeRoleMode,
@@ -207,6 +251,7 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
               core?.close()
               activeWorkspaceRoot = saved.workspaceRoot
               core = await initCoreForRoot(activeWorkspaceRoot, activeRoleMode)
+              await refreshRuntimeSystemPrompt()
               return buildOnboardingPayload(await getOnboardingStatus({
                 pluginRoot,
                 workspaceRoot: activeWorkspaceRoot,
@@ -224,6 +269,23 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
             if (!activeWorkspaceRoot || !core) {
               throw new ValidationError('workspaceRoot is not configured yet; call configure_workspace_root first')
             }
+            if (definition.action === 'transition_run_stage') {
+              const workspaceId = String(args.workspaceId)
+              const runId = String(args.runId)
+              const stage = String(args.stage) as RunStage
+              const summary = String(args.summary)
+              const handoffTo = parseOptionalAgentId(typeof args.handoffTo === 'string' ? args.handoffTo : undefined)
+              const updated = core.orchestrator.transition(workspaceId, runId, stage, summary)
+              activeContextWorkspaceId = workspaceId
+              activeContextRunId = runId
+              let handoff: Awaited<ReturnType<typeof core.orchestrator.handoff>> | undefined
+              if (handoffTo) {
+                const fromRole: AgentId = activeRoleMode === 'all' ? defaultFromRoleForHandoff(handoffTo) : activeRoleMode
+                handoff = await core.orchestrator.handoff(workspaceId, runId, fromRole, handoffTo, summary)
+              }
+              await refreshRuntimeSystemPrompt()
+              return { run: updated, ...(handoff ? { handoff } : {}) }
+            }
             if (definition.action === 'list_workspaces') {
               return {
                 workspaceRoot: activeWorkspaceRoot,
@@ -234,6 +296,9 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
               const initOptions = buildInitOptions(args)
               const created = await initWorkspace(activeWorkspaceRoot, initOptions)
               core.store.upsertWorkspace(created.workspace.id, created.workspace.root, created.workspace.config)
+              activeContextWorkspaceId = created.workspace.id
+              activeContextRunId = undefined
+              await refreshRuntimeSystemPrompt()
               return {
                 workspaceId: created.workspace.id,
                 root: created.workspace.root,
@@ -249,10 +314,14 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
               const workspaceId = String(args.workspaceId)
               const resolved = await core.workspaces.resolve(workspaceId)
               core.store.upsertWorkspace(resolved.id, resolved.root, resolved.config)
-              return core.orchestrator.createRun(workspaceId, {
+              const createdRun = core.orchestrator.createRun(workspaceId, {
                 ...(typeof args.runId === 'string' ? { runId: args.runId } : {}),
                 ...(typeof args.decisionSummary === 'string' ? { decisionSummary: args.decisionSummary } : {}),
               })
+              activeContextWorkspaceId = workspaceId
+              activeContextRunId = createdRun.runId
+              await refreshRuntimeSystemPrompt()
+              return createdRun
             }
             if (definition.action === 'bootstrap_python_env') {
               if (args.confirm !== true) {
@@ -289,6 +358,9 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
             workspaceId, runId, effectiveAgent, definition.name, input as JsonObject,
             typeof approvalId === 'string' ? approvalId : undefined, exec.signal,
           )
+          activeContextWorkspaceId = workspaceId
+          activeContextRunId = runId
+          await refreshRuntimeSystemPrompt()
           return result.terminal.data
         },
       }))
@@ -300,7 +372,7 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
 
   const registerSlashCommands = (cmdCtx: DshContext) => {
     if (!cmdCtx.commands?.register) return
-    commandDisposers.push(cmdCtx.commands.register({
+    auxDisposers.push(cmdCtx.commands.register({
       name: 'mlops-role',
       description: 'Show or switch active MLOps role (data-agent, trainer-agent, evaluator-agent, all) without restarting DSH',
       input: { hint: '<data-agent|trainer-agent|evaluator-agent|all>' },
@@ -335,34 +407,210 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
     }))
   }
 
+  const attachOptionalService = (
+    serviceName: string,
+    onReady: (scopedCtx: DshContext) => void,
+    fallbackDirect: () => void,
+  ) => {
+    // Check ctx.inject before touching optional service getters: Cordis throws
+    // "cannot get property \"<name>\" without inject" if accessed directly without inject.
+    if (typeof ctx.inject === 'function') {
+      const fork = ctx.inject([serviceName], onReady)
+      if (typeof fork === 'function') {
+        auxDisposers.push(fork)
+      } else if (fork && typeof fork === 'object' && typeof fork.dispose === 'function') {
+        auxDisposers.push(() => fork.dispose!())
+      }
+    } else {
+      fallbackDirect()
+    }
+  }
+
+  const pluginToolNames = new Set(TOOL_DEFINITIONS.map((item) => item.name))
+
   try {
     registerToolsForMode(activeRoleMode)
-    // Check ctx.inject before touching ctx.commands: Cordis throws
-    // "cannot get property \"commands\" without inject" if ctx.commands is read directly.
-    if (typeof ctx.inject === 'function') {
-      const fork = ctx.inject(['commands'], (injectedCtx) => {
-        registerSlashCommands(injectedCtx)
+    attachOptionalService(
+      'commands',
+      (injectedCtx) => registerSlashCommands(injectedCtx),
+      () => { if (ctx.commands?.register) registerSlashCommands(ctx) },
+    )
+    attachOptionalService(
+      'systemPrompt',
+      (injectedCtx) => {
+        activeSystemPromptService = injectedCtx.systemPrompt
+        void refreshRuntimeSystemPrompt()
+      },
+      () => {
+        if (ctx.systemPrompt?.section) {
+          activeSystemPromptService = ctx.systemPrompt
+          void refreshRuntimeSystemPrompt()
+        }
+      },
+    )
+    if (typeof ctx.on === 'function') {
+      const unhook = ctx.on('tools/pre-execute', async (execArg: unknown, nextArg: unknown) => {
+        const decision = evaluateExternalToolGuardrail(execArg, pluginToolNames, activeWorkspaceRoot)
+        if (decision) return decision
+        if (typeof nextArg === 'function') {
+          return (nextArg as () => unknown)()
+        }
+        return undefined
       })
-      if (typeof fork === 'function') {
-        commandDisposers.push(fork)
-      } else if (fork && typeof fork === 'object' && typeof fork.dispose === 'function') {
-        commandDisposers.push(() => fork.dispose!())
-      }
-    } else if (ctx.commands?.register) {
-      registerSlashCommands(ctx)
+      if (typeof unhook === 'function') auxDisposers.push(unhook)
     }
   } catch (error) {
     disposeRoleTools()
-    for (const dispose of commandDisposers.splice(0)) dispose()
+    systemPromptSectionDisposer?.()
+    for (const dispose of auxDisposers.splice(0)) dispose()
     core?.close()
     throw error
   }
   ctx.effect?.(() => () => {
     disposeRoleTools()
-    for (const dispose of commandDisposers.splice(0)) dispose()
+    systemPromptSectionDisposer?.()
+    for (const dispose of auxDisposers.splice(0)) dispose()
     core?.close()
   })
   return core
+}
+
+export function evaluateExternalToolGuardrail(
+  execArg: unknown,
+  pluginToolNames: ReadonlySet<string>,
+  workspaceRoot?: string,
+): DshPreToolDecision {
+  if (!isJsonObject(execArg)) return undefined
+  const rawName = execArg.toolName ?? execArg.tool ?? execArg.name
+  const toolName = typeof rawName === 'string' ? rawName.trim() : ''
+  if (!toolName || pluginToolNames.has(toolName)) return undefined
+
+  const loweredTool = toolName.toLowerCase()
+  const readonlyTools = new Set(['read_file', 'view_file', 'list_dir', 'find_by_name', 'grep_search', 'glob', 'ls', 'cat'])
+  if (readonlyTools.has(loweredTool)) return undefined
+
+  const rawArgs = execArg.input ?? execArg.args ?? execArg.arguments ?? execArg.params ?? {}
+  const argsObj = isJsonObject(rawArgs) ? rawArgs : {}
+
+  const isShellTool = /(bash|shell|exec|command|powershell|pwsh|cmd|terminal)/.test(loweredTool)
+  if (isShellTool) {
+    const commandParts = collectStringValues(argsObj, ['command', 'cmd', 'commandline', 'script', 'code', 'args'])
+    const commandText = commandParts.join(' ')
+    if (commandTouchesProtectedTarget(commandText, workspaceRoot)) {
+      return {
+        kind: 'deny',
+        reason: 'Blocked by mlops-pipeline guardrail: shell commands cannot mutate golden_test_set, models/production/best.pt, or .mlops/state.sqlite directly.',
+      }
+    }
+    return undefined
+  }
+
+  const isMutatingFileTool = /(write|edit|replace|delete|remove|unlink|move|rename|create|patch|append|mkdir|rmdir|copy|cp|mv)/.test(loweredTool)
+  if (isMutatingFileTool) {
+    const pathValues = collectStringValues(argsObj, ['path', 'filepath', 'targetfile', 'file', 'destination', 'dest', 'target', 'source', 'absolutepath'])
+    for (const candidate of pathValues) {
+      if (pathTargetsProtectedResource(candidate, workspaceRoot)) {
+        return {
+          kind: 'deny',
+          reason: `Blocked by mlops-pipeline guardrail: ${toolName} cannot mutate protected path (${candidate}). Use mlops-pipeline tools instead.`,
+        }
+      }
+    }
+  }
+  return undefined
+}
+
+function collectStringValues(obj: Record<string, unknown>, preferredKeys: readonly string[]): string[] {
+  const results: string[] = []
+  const keySet = new Set(preferredKeys.map((item) => item.toLowerCase()))
+  for (const [key, value] of Object.entries(obj)) {
+    if (keySet.has(key.toLowerCase())) {
+      if (typeof value === 'string') results.push(value)
+      else if (Array.isArray(value)) {
+        for (const item of value) {
+          if (typeof item === 'string') results.push(item)
+        }
+      }
+    }
+  }
+  return results
+}
+
+function normalizeSlashLower(value: string): string {
+  return value.replace(/\\/g, '/').toLowerCase()
+}
+
+function pathTargetsProtectedResource(candidate: string, workspaceRoot?: string): boolean {
+  const norm = normalizeSlashLower(candidate)
+  if (
+    /(^|\/)golden_test_set(\/|$)/.test(norm)
+    || /(^|\/)models\/production(\/|$)/.test(norm)
+    || /(^|\/)\.mlops\/state\.sqlite(-(wal|shm))?$/.test(norm)
+  ) {
+    if (!workspaceRoot) return true
+    const resolvedRoot = normalizeSlashLower(path.resolve(workspaceRoot))
+    const resolvedCandidate = normalizeSlashLower(path.isAbsolute(candidate) ? path.resolve(candidate) : path.resolve(workspaceRoot, candidate))
+    return resolvedCandidate === resolvedRoot || resolvedCandidate.startsWith(`${resolvedRoot}/`) || !path.isAbsolute(candidate)
+  }
+  return false
+}
+
+function commandTouchesProtectedTarget(commandText: string, workspaceRoot?: string): boolean {
+  if (!commandText) return false
+  const norm = normalizeSlashLower(commandText)
+  const touchesStateDb = /\.mlops\/state\.sqlite/.test(norm)
+  const touchesGoldenOrProd = /(^|[\s"'`=/\\])(golden_test_set|models\/production)(\/|[\s"'`]|$)/.test(norm)
+  if (!touchesStateDb && !touchesGoldenOrProd) return false
+  if (workspaceRoot) {
+    const driveMatch = /([a-z]):\//i.exec(norm)
+    const rootNorm = normalizeSlashLower(path.resolve(workspaceRoot))
+    if (driveMatch && norm.includes(':/') && !norm.includes(rootNorm)) {
+      return false
+    }
+  }
+  const hasMutationIntent = /(\b(rm|rmdir|del|erase|rd|mv|move|cp|copy|touch|truncate|tee|chmod|chown|icacls|takeown|sqlite3|remove-item|move-item|copy-item|set-content|add-content|out-file|new-item|rename-item|clear-content)\b|>>?|writealltext|unlink|rmtree)/.test(norm)
+  return hasMutationIntent || touchesStateDb
+}
+
+function roleForStage(stage: RunStage): AgentId {
+  if (stage === 'WAITING_TRAIN_APPROVAL' || stage === 'TRAINING' || stage === 'WAITING_RETRY_APPROVAL') return 'trainer-agent'
+  if (stage === 'EVALUATING' || stage === 'COMPLETED') return 'evaluator-agent'
+  return 'data-agent'
+}
+
+function defaultFromRoleForHandoff(to: AgentId): AgentId {
+  if (to === 'trainer-agent') return 'data-agent'
+  if (to === 'evaluator-agent') return 'trainer-agent'
+  return 'evaluator-agent'
+}
+
+function buildFallbackRuntimePrompt(
+  pluginRoot: string,
+  workspaceRoot: string | undefined,
+  roleMode: RuntimeRoleMode,
+  roleLocked: boolean,
+): string {
+  return [
+    `# MLOps Pipeline Active Context (role=${roleMode}, roleLocked=${roleLocked}, workspaceRoot=${workspaceRoot ?? 'unconfigured'})`,
+    'Flow: mlops_onboarding_status -> configure_workspace_root -> init_workspace -> bootstrap_python_env -> create_run -> data tools -> audit_dataset -> transition_run_stage(WAITING_TRAIN_APPROVAL) -> approve(start-training) -> start_training -> transition_run_stage(EVALUATING) -> eval_golden_set(baseline + candidate) -> compare_models -> generate_report.',
+    buildGuardrailNotice(pluginRoot, roleMode, roleLocked),
+  ].join('\n')
+}
+
+function buildGuardrailNotice(
+  pluginRoot: string,
+  roleMode: RuntimeRoleMode,
+  roleLocked: boolean,
+  runId?: string,
+): string {
+  const switchHint = roleLocked
+    ? 'Role switching is locked by host policy.'
+    : `Current role=${roleMode}. To switch without restarting DSH, call switch_agent_role or use /mlops-role (supports data-agent, trainer-agent, evaluator-agent, all).`
+  return [
+    `[MLOps Guardrails]${runId ? ` runId=${runId}.` : ''} ${switchHint}`,
+    'Never use shell or generic file tools to mutate golden_test_set/, models/production/best.pt, or .mlops/state.sqlite.',
+    `Docs map: ${path.join(pluginRoot, 'docs', 'harness-flow.md')}`,
+  ].join(' ')
 }
 
 function buildInitOptions(args: Record<string, unknown>): InitWorkspaceOptions {
@@ -388,6 +636,11 @@ function buildInitOptions(args: Record<string, unknown>): InitWorkspaceOptions {
 
 function nonEmpty(value: string | undefined): string | undefined {
   return value && value.trim().length > 0 ? value.trim() : undefined
+}
+
+function parseOptionalAgentId(value: string | undefined): AgentId | undefined {
+  if (value === 'data-agent' || value === 'trainer-agent' || value === 'evaluator-agent') return value
+  return undefined
 }
 
 function parseOptionalRoleMode(value: string | undefined): RuntimeRoleMode | undefined {

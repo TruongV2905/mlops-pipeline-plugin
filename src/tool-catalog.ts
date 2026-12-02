@@ -158,6 +158,47 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     timeoutMs: 5_000,
   },
   {
+    name: "transition_run_stage",
+    description:
+      "Advance a run stage through the orchestrator state machine (enforcing evidence gates) and optionally emit a structured handoff.",
+    script: "@core",
+    action: "transition_run_stage",
+    scope: "bootstrap",
+    inputSchema: object(
+      {
+        workspaceId: string("Registered workspace identifier"),
+        runId: string("Existing run identifier"),
+        stage: {
+          type: "string",
+          enum: [
+            "PREPROCESSING",
+            "TRIAGING",
+            "WAITING_ANNOTATION",
+            "WAITING_DATASET_APPROVAL",
+            "EXPORTING",
+            "AUDITING",
+            "WAITING_TRAIN_APPROVAL",
+            "TRAINING",
+            "WAITING_RETRY_APPROVAL",
+            "EVALUATING",
+            "COMPLETED",
+            "FAILED",
+            "CANCELLED",
+          ],
+        },
+        summary: string("Concise decision summary for the transition"),
+        handoffTo: {
+          type: "string",
+          enum: ["data-agent", "trainer-agent", "evaluator-agent"],
+        },
+      },
+      ["workspaceId", "runId", "stage", "summary"],
+    ),
+    allowedAgents: ["data-agent", "trainer-agent", "evaluator-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 10_000,
+  },
+  {
     name: "hello_world",
     description: "Run the TypeScript-to-Python connectivity smoke test.",
     script: "tools/hello_world.py",

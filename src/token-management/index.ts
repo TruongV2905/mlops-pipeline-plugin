@@ -55,7 +55,7 @@ export function createTokenManagementServices(deps: {
 
 export * from './types.js'
 export * from './estimation.js'
-export { ContextManager, sanitizeUntrustedText } from './context-manager.js'
+export { ContextManager, renderContextBundlePrompt, sanitizeUntrustedText } from './context-manager.js'
 export { evaluateStageRouting, type RoutingContext } from './deterministic-router.js'
 export { selectToolsForStage } from './tool-selector.js'
 export { compactToolOutput, paginateArtifactPayload } from './output-compactor.js'

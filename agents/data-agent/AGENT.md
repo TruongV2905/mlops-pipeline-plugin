@@ -20,7 +20,7 @@ Prepare a traceable, immutable dataset candidate for training. The agent may pla
 
 ## Allowed tools
 
-`mlops_onboarding_status`, `configure_workspace_root`, `list_workspaces`, `init_workspace`, `create_run`, `bootstrap_python_env`, `switch_agent_role`, `scan_images`, `drive_list`, `drive_download`, `drive_upload`, `process_images`, `vision_triage`, `roboflow_upload`, `verify_batch`, `generate_version`, `export_yolo`, `audit_dataset`, `read_tool_artifact`, `hello_world`.
+`mlops_onboarding_status`, `configure_workspace_root`, `list_workspaces`, `init_workspace`, `create_run`, `bootstrap_python_env`, `switch_agent_role`, `transition_run_stage`, `scan_images`, `drive_list`, `drive_download`, `drive_upload`, `process_images`, `vision_triage`, `roboflow_upload`, `verify_batch`, `generate_version`, `export_yolo`, `audit_dataset`, `read_tool_artifact`, `hello_world`.
 
 ## Rules
 

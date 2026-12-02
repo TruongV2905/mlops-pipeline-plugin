@@ -115,7 +115,9 @@ Plugin không chứa API key, workspace path hoặc cloud credential mặc đị
 `src/adapters/dsh.ts` cố ý giữ contract nhỏ:
 
 - `ctx.tools.register(...)` để đăng ký tool và cập nhật động khi đổi role.
-- `ctx.commands?.register(...)` (hoặc `ctx.inject(['commands'], ...)`) để đăng ký slash command `/mlops-role`.
+- `ctx.inject(['commands'], ...)` để đăng ký slash command `/mlops-role`.
+- `ctx.inject(['systemPrompt'], ...)` để nối `ContextManager` vào `systemPrompt.section(...)` của DSH và làm mới theo `workspaceId`/`role`/`stage`.
+- `ctx.on('tools/pre-execute', ...)` để chặn các tool ngoài plugin (như file/shell tool mặc định của DSH) sửa trực tiếp `golden_test_set/`, `models/production/best.pt` hoặc `.mlops/state.sqlite`.
 - `ctx.effect(...)` để dọn tài nguyên khi plugin bị unmount.
 - `runtimeAgentRole` do host cấu hình (`data-agent`, `trainer-agent`, `evaluator-agent`, hoặc `all`) để lọc tool được phép đăng ký; khi không bật `lockAgentRole`, có thể chuyển role trực tiếp qua `switch_agent_role` hoặc `/mlops-role` mà không cần restart DSH.
 

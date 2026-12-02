@@ -355,6 +355,7 @@ User click hoặc thông báo ngoài hệ thống không thay thế evidence. N�
 | --- | --- | --- | --- |
 | `hello_world` | Cả ba | Không | Smoke test TypeScript-to-Python |
 | `switch_agent_role` | Cả ba | Không | Chuyển role (`data-agent`, `trainer-agent`, `evaluator-agent`, `all`) trực tiếp trong DSH không cần restart (trừ khi bật `lockAgentRole`) |
+| `transition_run_stage` | Cả ba | Không | Chuyển stage run qua `Orchestrator` (kiểm tra evidence gate) và tùy chọn phát `HANDOFF` + cập nhật prompt theo stage |
 
 ### 9.2. Data tools
 

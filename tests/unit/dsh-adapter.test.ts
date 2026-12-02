@@ -3,8 +3,8 @@ import { mkdtemp, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { mountDshTools, type DshCommandResult, type DshContext } from '../../src/adapters/dsh.js'
-import { GuardrailError } from '../../src/errors.js'
+import { evaluateExternalToolGuardrail, mountDshTools, type DshCommandResult, type DshContext } from '../../src/adapters/dsh.js'
+import { GuardrailError, PluginError } from '../../src/errors.js'
 import { TOOL_DEFINITIONS } from '../../src/tool-catalog.js'
 import { createWorkspace } from '../helpers.js'
 
@@ -199,13 +199,15 @@ test('DSH adapter blocks role switching when lockAgentRole is true', async () =>
   }
 })
 
-test('DSH adapter uses ctx.inject for commands without accessing ctx.commands directly on strict Cordis contexts', async () => {
+test('DSH adapter uses ctx.inject for commands and systemPrompt without direct property access on strict Cordis contexts', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'mlops-dsh-cordis-'))
   await createWorkspace(root)
   const bootstrapPath = path.join(root, 'bootstrap.json')
-  const tools = new Map<string, unknown>()
+  const tools = new Map<string, { execute: (args: Record<string, unknown>, exec: { signal?: AbortSignal }) => Promise<unknown> }>()
   const commands = new Map<string, (inv: { rawInput?: string }) => Promise<DshCommandResult> | DshCommandResult>()
-  let forkDisposed = false
+  const sections = new Map<string, string>()
+  const preExecuteHooks: Array<(exec: unknown, next: () => unknown) => Promise<unknown>> = []
+  let forkDisposes = 0
   let disposer: (() => void) | undefined
 
   const injectedCtx = {
@@ -216,19 +218,32 @@ test('DSH adapter uses ctx.inject for commands without accessing ctx.commands di
         return () => { commands.delete(def.name) }
       },
     },
+    systemPrompt: {
+      section(def: { name: string; content: string }) {
+        sections.set(def.name, def.content)
+        return () => { sections.delete(def.name) }
+      },
+    },
   } as unknown as DshContext
 
   const strictCtx = {
     tools: {
-      register(def: { name: string }) {
-        tools.set(def.name, def)
+      register(def: { name: string; execute: (args: Record<string, unknown>, exec: { signal?: AbortSignal }) => Promise<unknown> }) {
+        tools.set(def.name, { execute: def.execute })
         return () => { tools.delete(def.name) }
       },
     },
     inject(services: string[], callback: (ctx: DshContext) => void) {
-      assert.deepEqual(services, ['commands'])
+      assert.ok(services[0] === 'commands' || services[0] === 'systemPrompt')
       callback(injectedCtx)
-      return { dispose: () => { forkDisposed = true } }
+      return { dispose: () => { forkDisposes += 1 } }
+    },
+    on(event: string, listener: (exec: unknown, next: () => unknown) => Promise<unknown>) {
+      if (event === 'tools/pre-execute') preExecuteHooks.push(listener)
+      return () => {
+        const idx = preExecuteHooks.indexOf(listener)
+        if (idx >= 0) preExecuteHooks.splice(idx, 1)
+      }
     },
     effect(factory: () => void | (() => void)) { disposer = factory() || undefined },
   } as unknown as DshContext
@@ -236,6 +251,11 @@ test('DSH adapter uses ctx.inject for commands without accessing ctx.commands di
   Object.defineProperty(strictCtx, 'commands', {
     get() {
       throw new Error('cannot get property "commands" without inject')
+    },
+  })
+  Object.defineProperty(strictCtx, 'systemPrompt', {
+    get() {
+      throw new Error('cannot get property "systemPrompt" without inject')
     },
   })
 
@@ -247,12 +267,81 @@ test('DSH adapter uses ctx.inject for commands without accessing ctx.commands di
     bootstrapPath,
   })
   try {
+    await new Promise((resolve) => setImmediate(resolve))
     assert.ok(tools.size > 0)
     assert.equal(commands.has('mlops-role'), true)
+    assert.match(sections.get('mlops-pipeline-context') ?? '', /MLOps Pipeline Active Context/)
+
+    // create_run + transition_run_stage updates systemPrompt via ContextManager & enforces evidence gates
+    await tools.get('create_run')!.execute({ workspaceId: 'ganoderma-v1', runId: 'r_ctx' }, {})
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.match(sections.get('mlops-pipeline-context') ?? '', /workspace=ganoderma-v1, role=data-agent, stage=DISCOVERED/)
+    assert.match(sections.get('mlops-pipeline-context') ?? '', /MLOps Pipeline Flow/)
+
+    await tools.get('transition_run_stage')!.execute({
+      workspaceId: 'ganoderma-v1',
+      runId: 'r_ctx',
+      stage: 'PREPROCESSING',
+      summary: 'Start preprocessing',
+    }, {})
+    await tools.get('transition_run_stage')!.execute({
+      workspaceId: 'ganoderma-v1',
+      runId: 'r_ctx',
+      stage: 'TRIAGING',
+      summary: 'Start triaging',
+    }, {})
+    await tools.get('transition_run_stage')!.execute({
+      workspaceId: 'ganoderma-v1',
+      runId: 'r_ctx',
+      stage: 'WAITING_ANNOTATION',
+      summary: 'Waiting annotation',
+    }, {})
+    await tools.get('transition_run_stage')!.execute({
+      workspaceId: 'ganoderma-v1',
+      runId: 'r_ctx',
+      stage: 'AUDITING',
+      summary: 'Auditing dataset',
+    }, {})
+
+    // Gate: cannot transition AUDITING -> WAITING_TRAIN_APPROVAL without passing audit_dataset
+    await assert.rejects(
+      tools.get('transition_run_stage')!.execute({
+        workspaceId: 'ganoderma-v1',
+        runId: 'r_ctx',
+        stage: 'WAITING_TRAIN_APPROVAL',
+        summary: 'Attempt bypass',
+      }, {}),
+      (err: unknown) => err instanceof PluginError && err.code === 'AUDIT_EVIDENCE_REQUIRED',
+    )
+
+    // Pre-execute guardrail blocks external DSH tools from mutating protected paths
+    assert.equal(preExecuteHooks.length, 1)
+    let nextCalled = false
+    const deniedWrite = await preExecuteHooks[0]!({
+      toolName: 'write_file',
+      input: { path: path.join(root, 'ganoderma-v1', 'golden_test_set', 'images', 'leak.jpg') },
+    }, () => { nextCalled = true; return 'ok' }) as { kind: string }
+    assert.equal(deniedWrite.kind, 'deny')
+    assert.equal(nextCalled, false)
+
+    const deniedBash = evaluateExternalToolGuardrail({
+      toolName: 'bash',
+      input: { command: 'rm -rf ganoderma-v1/models/production/best.pt' },
+    }, new Set(TOOL_DEFINITIONS.map((item) => item.name)), root)
+    assert.equal(deniedBash?.kind, 'deny')
+
+    const allowedRead = await preExecuteHooks[0]!({
+      toolName: 'read_file',
+      input: { path: path.join(root, 'ganoderma-v1', 'golden_test_set', 'data.yaml') },
+    }, () => { nextCalled = true; return 'allowed' })
+    assert.equal(allowedRead, 'allowed')
+    assert.equal(nextCalled, true)
   } finally {
     disposer?.()
-    assert.equal(forkDisposed, true)
+    assert.equal(forkDisposes, 2)
     assert.equal(commands.size, 0)
+    assert.equal(sections.size, 0)
+    assert.equal(preExecuteHooks.length, 0)
     core.close()
   }
 })

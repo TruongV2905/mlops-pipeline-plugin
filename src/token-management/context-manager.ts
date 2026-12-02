@@ -7,24 +7,24 @@ import { estimateTextTokens } from './estimation.js'
 import type { ContextBundle, ContextSection } from './types.js'
 
 const ROLE_SKILLS: Record<AgentId, readonly string[]> = {
-  'data-agent': ['vision-triage', 'dataset-audit'],
-  'trainer-agent': ['yolo-self-healing'],
-  'evaluator-agent': ['model-diagnosis'],
+  'data-agent': ['vision-triage', 'dataset-audit', 'mlops-pipeline-flow'],
+  'trainer-agent': ['yolo-self-healing', 'mlops-pipeline-flow'],
+  'evaluator-agent': ['model-diagnosis', 'mlops-pipeline-flow'],
 }
 
 const STAGE_SKILLS: Partial<Record<RunStage, readonly string[]>> = {
-  DISCOVERED: [],
+  DISCOVERED: ['mlops-pipeline-flow'],
   PREPROCESSING: [],
   TRIAGING: ['vision-triage'],
   WAITING_ANNOTATION: [],
-  WAITING_DATASET_APPROVAL: ['dataset-audit'],
+  WAITING_DATASET_APPROVAL: ['dataset-audit', 'mlops-pipeline-flow'],
   EXPORTING: ['dataset-audit'],
   AUDITING: ['dataset-audit'],
-  WAITING_TRAIN_APPROVAL: ['yolo-self-healing'],
+  WAITING_TRAIN_APPROVAL: ['yolo-self-healing', 'mlops-pipeline-flow'],
   TRAINING: ['yolo-self-healing'],
-  WAITING_RETRY_APPROVAL: ['yolo-self-healing'],
+  WAITING_RETRY_APPROVAL: ['yolo-self-healing', 'mlops-pipeline-flow'],
   EVALUATING: ['model-diagnosis'],
-  COMPLETED: ['model-diagnosis'],
+  COMPLETED: ['model-diagnosis', 'mlops-pipeline-flow'],
   FAILED: ['yolo-self-healing', 'dataset-audit', 'model-diagnosis'],
   CANCELLED: [],
 }
@@ -145,6 +145,16 @@ export class ContextManager {
       if (key.startsWith(`${workspaceId}:`)) this.cache.delete(key)
     }
   }
+}
+
+export function renderContextBundlePrompt(bundle: ContextBundle): string {
+  const parts: string[] = [
+    `# MLOps Runtime Context (workspace=${bundle.workspaceId}, role=${bundle.role}, stage=${bundle.stage})`,
+  ]
+  for (const section of [...bundle.workspaceContext, ...bundle.systemRules, ...bundle.skillSections]) {
+    parts.push(section.content)
+  }
+  return parts.join('\n\n')
 }
 
 export function sanitizeUntrustedText(value: string, maxChars = 500): string {
