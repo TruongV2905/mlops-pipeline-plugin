@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { SCHEMA_VERSION, type JsonObject, type ToolDefinition, type ToolExecutionResult, type ToolInvocation } from './contracts.js'
 import { ApprovalGate, hashApprovalConfig } from '../guardrails/approval_gate.js'
+import { filterNonEmptyEnv, loadEnvFile, resolveEnvPaths } from './env-file.js'
 import { GuardrailError, PluginError } from './errors.js'
 import { validateSchema } from './schema-validator.js'
 import { PythonRunner, type PythonToolRequest } from './python-runner.js'
@@ -76,10 +77,23 @@ export class ToolRegistry {
           ...input,
         },
       }
+      const envPath = await this.workspaces.guard(invocation.workspaceId, '.env', 'read')
+      const workspaceEnv = resolveEnvPaths(filterNonEmptyEnv(await loadEnvFile(envPath.absolutePath)), workspace.root)
+      const executableOverride = workspaceEnv.PYTHON_EXECUTABLE
       const streamedEvents: ToolExecutionResult['events'] = []
-      const result = await this.runner.run(definition.script, request, definition.timeoutMs, invocation.signal, (event) => {
-        if (event.type !== 'TOOL_RESULT' && event.type !== 'TOOL_ERROR') streamedEvents.push(this.events.ingest(event))
-      })
+      const result = await this.runner.run(
+        definition.script,
+        request,
+        definition.timeoutMs,
+        invocation.signal,
+        (event) => {
+          if (event.type !== 'TOOL_RESULT' && event.type !== 'TOOL_ERROR') streamedEvents.push(this.events.ingest(event))
+        },
+        {
+          environment: workspaceEnv,
+          ...(executableOverride ? { executable: executableOverride } : {}),
+        },
+      )
       this.persistToolOutcome(definition, invocation, result)
       const terminal = this.events.ingest(result.terminal)
       return { ...result, events: [...streamedEvents, terminal], terminal }

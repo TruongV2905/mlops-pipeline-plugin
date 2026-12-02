@@ -84,7 +84,7 @@ Luồng đồng bộ chính là `host -> orchestrator -> registry -> PythonRunne
 | Tool registry | `src/registry.ts` | Boundary trung tâm cho validate, authorize, guard, approval và execute |
 | Orchestrator | `src/orchestrator.ts` | State machine, retry policy, evidence gate và handoff event |
 | Python runner | `src/python-runner.ts` | Spawn process an toàn, JSONL protocol, timeout và cancellation |
-| Workspace registry | `src/workspace.ts` | Nạp/validate workspace config và cấu trúc thư mục bắt buộc |
+| Workspace registry | `src/workspace.ts` | Nạp/validate workspace config, cấu trúc thư mục và hàm `initWorkspace` scaffolding |
 | State store | `src/state-store.ts` | SQLite single-writer cho runs, events, approvals và evaluations |
 | Event bus | `src/events.ts` | Lưu sự kiện trước khi phát tới subscriber trong process |
 | Schema validator | `src/schema-validator.ts` | Validate subset JSON Schema tại boundary |
@@ -99,11 +99,12 @@ Luồng đồng bộ chính là `host -> orchestrator -> registry -> PythonRunne
 
 `createPluginCore()` trong `src/index.ts` lắp ghép các dependency theo thứ tự:
 
-1. `WorkspaceRegistry` được tạo từ `workspaceRoot` do host truyền vào.
-2. `StateStore` mở SQLite tại `statePath`; mặc định là `.mlops/state.sqlite` bên trong workspace root.
+1. Core nhận `workspaceRoot` từ host, đọc `<workspaceRoot>/.env` (nếu có) mà không thay đổi `process.env`, rồi tạo `WorkspaceRegistry`.
+2. Cấu hình Core hợp nhất theo thứ tự: config trực tiếp, environment tiến trình, `<workspaceRoot>/.env`, mặc định. `StateStore` mở SQLite tại `statePath`; mặc định là `.mlops/state.sqlite` bên trong workspace root.
+3. Khi `ToolRegistry` thực thi Python tool cho một `workspaceId` cụ thể, nó kiểm tra path và nạp thêm `<workspaceRoot>/<workspaceId>/.env` (nếu có); các giá trị khác rỗng ở cấp workspace sẽ override biến từ root/process khi spawn subprocess cho đúng workspace đó (trừ `pythonExecutable` nếu đã cố định ở direct config).
 3. `EventBus` dùng cùng StateStore để bảo đảm event được persist trước khi publish.
 4. `ApprovalGate` quản lý lifecycle của approval.
-5. `PythonRunner` xác định launcher từ config hoặc biến môi trường; trên Windows mặc định dùng `py`.
+5. `PythonRunner` xác định launcher từ cấu hình đã hợp nhất; trên Windows mặc định dùng `py`, đồng thời truyền environment workspace xuống subprocess.
 6. `ToolRegistry` nhận catalog, runner, workspace registry, event bus và approval gate.
 7. `Orchestrator` quản lý run lifecycle và gọi tool qua Registry.
 

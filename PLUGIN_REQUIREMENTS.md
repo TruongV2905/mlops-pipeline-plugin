@@ -100,7 +100,7 @@ Mỗi workspace có `AGENTS.md`, `config.yaml`, `images/{incoming,processed,bord
 
 Config tối thiểu: workspaceId, domain, classes, mode cloud/local, automation enabled, drive folder ID, Roboflow workspace/project IDs, dataset/model paths, training limits, evaluation thresholds, polling interval. Secrets chỉ lấy từ env hoặc secret store.
 
-Ganoderma context theo Rev05: `primordium`, `fruiting`, `maturing`, `harvest_ready`; chấp nhận nền xóa phông nếu nấm rõ; loại ảnh mũ nấm nhòe, lóa mạnh hoặc không có tai nấm; ưu tiên Recall harvest_ready >= 0.85; không đề xuất promote khi mAP50 giảm. Defect-demo có class/rules riêng do team cung cấp (không tự bịa dataset thật).
+Ganoderma (`primordium`, `fruiting`, `maturing`, `harvest_ready`, `harvest_ready >= 0.85`) là workspace demo tham chiếu (`examples/workspaces/ganoderma-v1`), không phải giới hạn domain của plugin. Core, tools, evaluation policy (`evaluation.minRecallByClass`) và CLI `init-workspace` phải hoạt động tổng quát cho nhiều loại nấm hoặc đối tượng detection khác thông qua `config.yaml`, `AGENTS.md` và `.env` riêng của từng workspace. `defect-demo` có class/rules riêng do team cung cấp (không tự bịa dataset thật).
 
 **Acceptance:** chuyển workspace đổi context, config và đường dẫn mà không sửa core; không đọc/ghi chéo workspace; thiếu config báo lỗi rõ.
 
@@ -157,7 +157,7 @@ CUDA OOM: giảm batch một nửa (tối thiểu 2), workers=0; không retry n�
 
 ### 6.3 Evaluation
 
-Baseline và candidate dùng cùng golden manifest/checksum, class mapping, evaluation config và thresholds. Không so sánh nếu thiếu baseline hoặc golden set không hợp lệ; báo BASELINE_MISSING/INVALID_GOLDEN_SET. Lưu raw metrics, delta = candidate - baseline, recommendation PROMOTE_CANDIDATE hoặc KEEP_BASELINE; nếu mAP50 giảm hoặc harvest_ready recall dưới mục tiêu thì khuyến nghị giữ baseline theo policy. Không ghi đè production model. 5 epochs chỉ nhằm demo pipeline, không cam kết chất lượng thật.
+Baseline và candidate dùng cùng golden manifest/checksum, class mapping, evaluation config và thresholds. Không so sánh nếu thiếu baseline hoặc golden set không hợp lệ; báo BASELINE_MISSING/INVALID_GOLDEN_SET. Lưu raw metrics, delta = candidate - baseline, recommendation PROMOTE_CANDIDATE hoặc KEEP_BASELINE; nếu mAP50 giảm hoặc bất kỳ class recall nào trong `evaluation.minRecallByClass` dưới mục tiêu thì khuyến nghị giữ baseline theo policy. Không ghi đè production model. 5 epochs chỉ nhằm demo pipeline, không cam kết chất lượng thật.
 
 ## 7. Safety — REQ-004 (P0)
 

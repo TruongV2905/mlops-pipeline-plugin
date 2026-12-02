@@ -12,6 +12,8 @@ if (request.data.action === 'invalid-json') {
 } else if (request.data.action === 'error') {
   process.stdout.write(`${JSON.stringify(envelope('TOOL_ERROR', { code: 'SIMULATED', simulated: true }))}\n`)
   process.exitCode = 2
+} else if (request.data.action === 'env') {
+  process.stdout.write(`${JSON.stringify(envelope('TOOL_RESULT', { value: process.env.MLOPS_TEST_WORKSPACE_VALUE, googleAuthPath: process.env.GOOGLE_APPLICATION_CREDENTIALS }))}\n`)
 } else {
   process.stdout.write(`${JSON.stringify(envelope('STAGE_PROGRESS', { step: 1 }))}\n`)
   process.stdout.write(`${JSON.stringify(envelope('TOOL_RESULT', { ok: true, source: 'test-fixture' }))}\n`)

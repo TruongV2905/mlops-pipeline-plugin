@@ -11,6 +11,7 @@ dist/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+debug.log
 
 # Runtime workspaces and large/sensitive ML artifacts
 workspaces/

@@ -1,7 +1,7 @@
-import { readFile, realpath, stat } from 'node:fs/promises'
+import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { parse } from 'yaml'
-import type { WorkspaceConfig } from './contracts.js'
+import { parse, stringify } from 'yaml'
+import type { WorkspaceConfig, WorkspaceMode } from './contracts.js'
 import { ValidationError } from './errors.js'
 import { guardWorkspacePath, type GuardedPath } from '../guardrails/workspace_guard.js'
 import type { MutationOperation } from '../guardrails/protected_paths.js'
@@ -24,6 +24,34 @@ export interface ResolvedWorkspace {
   root: string
   config: WorkspaceConfig
   agentsFile: string
+}
+
+export interface InitWorkspaceOptions {
+  workspaceId: string
+  domain?: string
+  classes?: string[]
+  mode?: WorkspaceMode
+  automationEnabled?: boolean
+  driveFolderId?: string
+  roboflowWorkspaceId?: string
+  roboflowProjectId?: string
+  allowCpu?: boolean
+  maxEpochs?: number
+  maxBatch?: number
+  maxImageSize?: number
+  maxRetries?: number
+  minMap50?: number
+  minRecallByClass?: Record<string, number>
+  pollingIntervalSeconds?: number
+  negativeImagesAllowed?: boolean
+  minSamplesPerClass?: number
+}
+
+export interface InitWorkspaceResult {
+  workspace: ResolvedWorkspace
+  createdDirectories: string[]
+  createdFiles: string[]
+  skippedFiles: string[]
 }
 
 export class WorkspaceRegistry {
@@ -85,6 +113,139 @@ export class WorkspaceRegistry {
   expectedDirectories(): readonly string[] {
     return REQUIRED_DIRS
   }
+}
+
+export async function initWorkspace(workspaceRoot: string, options: InitWorkspaceOptions): Promise<InitWorkspaceResult> {
+  if (!workspaceRoot || !workspaceRoot.trim()) throw new ValidationError('WORKSPACE_ROOT is required')
+  validateWorkspaceId(options.workspaceId)
+  const mode: WorkspaceMode = options.mode ?? 'local'
+  const classes = options.classes?.map((item) => item.trim()).filter(Boolean)
+  const rawConfig: Record<string, unknown> = {
+    workspaceId: options.workspaceId,
+    domain: options.domain?.trim() || 'object-detection',
+    classes: classes && classes.length > 0 ? classes : ['target'],
+    mode,
+    automation: { enabled: options.automationEnabled ?? false },
+    paths: {
+      images: 'images',
+      datasets: 'datasets',
+      models: 'models',
+      goldenTestSet: 'golden_test_set',
+      runs: 'runs',
+      artifacts: 'artifacts',
+    },
+    training: {
+      allowCpu: options.allowCpu ?? false,
+      maxEpochs: options.maxEpochs ?? 5,
+      maxBatch: options.maxBatch ?? 16,
+      maxImageSize: options.maxImageSize ?? 640,
+      maxRetries: options.maxRetries ?? 2,
+    },
+    evaluation: {
+      minMap50: options.minMap50 ?? 0.5,
+      minRecallByClass: options.minRecallByClass ?? {},
+    },
+    pollingIntervalSeconds: options.pollingIntervalSeconds ?? 30,
+    negativeImagesAllowed: options.negativeImagesAllowed ?? false,
+    minSamplesPerClass: options.minSamplesPerClass ?? 10,
+    ...(options.driveFolderId ? { drive: { folderId: options.driveFolderId } } : {}),
+    ...(options.roboflowWorkspaceId || options.roboflowProjectId
+      ? {
+          roboflow: {
+            ...(options.roboflowWorkspaceId ? { workspaceId: options.roboflowWorkspaceId } : {}),
+            ...(options.roboflowProjectId ? { projectId: options.roboflowProjectId } : {}),
+          },
+        }
+      : {}),
+  }
+  const validated = validateWorkspaceConfig(rawConfig, options.workspaceId)
+
+  await mkdir(path.resolve(workspaceRoot), { recursive: true })
+  const registry = await WorkspaceRegistry.create(workspaceRoot)
+  const workspaceDir = await guardWorkspacePath(registry.root, options.workspaceId, 'create')
+  await mkdir(workspaceDir.absolutePath, { recursive: true })
+
+  const createdDirectories: string[] = []
+  for (const relativeDir of REQUIRED_DIRS) {
+    const guarded = await guardWorkspacePath(workspaceDir.absolutePath, relativeDir, 'read')
+    try {
+      const existing = await stat(guarded.absolutePath)
+      if (!existing.isDirectory()) throw new ValidationError(`Expected ${relativeDir} to be a directory`)
+    } catch (error) {
+      if (!isMissingEntry(error)) throw error
+      await mkdir(guarded.absolutePath, { recursive: true })
+      createdDirectories.push(relativeDir)
+    }
+  }
+
+  const createdFiles: string[] = []
+  const skippedFiles: string[] = []
+  const templates: Array<[string, string]> = [
+    ['config.yaml', stringify(validated)],
+    ['AGENTS.md', renderWorkspaceAgentsMarkdown(validated)],
+    ['.env', renderWorkspaceDotenv(validated.workspaceId)],
+  ]
+  for (const [relativeFile, content] of templates) {
+    const guarded = await guardWorkspacePath(workspaceDir.absolutePath, relativeFile, 'create')
+    if (await writeFileExclusive(guarded.absolutePath, content)) createdFiles.push(relativeFile)
+    else skippedFiles.push(relativeFile)
+  }
+
+  const workspace = await registry.resolve(options.workspaceId, true)
+  return { workspace, createdDirectories, createdFiles, skippedFiles }
+}
+
+function renderWorkspaceAgentsMarkdown(config: WorkspaceConfig): string {
+  const recallTargets = Object.entries(config.evaluation.minRecallByClass)
+  const recallLine = recallTargets.length > 0
+    ? recallTargets.map(([name, value]) => `\`${name}\` >= ${value}`).join(', ')
+    : 'No class-specific recall target configured'
+  return [
+    `# ${config.workspaceId} workspace context`,
+    '',
+    `Domain: \`${config.domain}\``,
+    `Classes: ${config.classes.map((item) => `\`${item}\``).join(', ')}`,
+    '',
+    '## Triage rules',
+    '',
+    '- Accept a sharp target object even when the background is blurred or removed.',
+    '- Reject a blurred foreground target, severe glare, or an image without a target object.',
+    '- Route uncertain samples to `BORDERLINE` for manual review.',
+    '',
+    '## Evaluation rules',
+    '',
+    `- Minimum mAP50 reference: ${config.evaluation.minMap50}.`,
+    `- Critical class recall targets: ${recallLine}.`,
+    '- Never recommend promotion when candidate mAP50 decreases below baseline.',
+    '',
+  ].join('\n')
+}
+
+function renderWorkspaceDotenv(workspaceId: string): string {
+  return [
+    `# Workspace-specific environment overrides for ${workspaceId}`,
+    '# Non-empty values here override <workspaceRoot>/.env and process env for tools in this workspace.',
+    '# Leave empty or remove unused keys to inherit root/process settings.',
+    'GEMINI_API_KEY=',
+    'GEMINI_MODEL=',
+    'ROBOFLOW_API_KEY=',
+    'GOOGLE_APPLICATION_CREDENTIALS=',
+    '',
+  ].join('\n')
+}
+
+async function writeFileExclusive(filePath: string, content: string): Promise<boolean> {
+  try {
+    await writeFile(filePath, content, { encoding: 'utf8', flag: 'wx' })
+    return true
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'EEXIST') return false
+    throw error
+  }
+}
+
+function isMissingEntry(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && error.code === 'ENOENT'
 }
 
 function validateWorkspaceId(value: string): void {

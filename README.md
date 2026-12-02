@@ -5,8 +5,8 @@ Plugin MLOps dùng chung cho nhiều workspace, gồm core TypeScript, tool th�
 ## Trạng thái triển khai
 
 - Core độc lập: hoàn chỉnh và đã kiểm thử trên Windows/Node.js 22.19.0.
-- Python tools: đã triển khai logic thật; môi trường kiểm thử hiện tại không có Python nên smoke/training/cloud được ghi `BLOCKED`/`NOT_RUN`, không ghi giả là pass.
-- DeepSeek Harness: adapter dùng contract chính thức `apply(ctx)`, `inject = ['tools']`, `ctx.tools.register()` và Cordis Config schema. Runtime upstream vẫn ở developer preview; chưa có `dsh` cục bộ và upstream master hiện yêu cầu Node mới hơn máy kiểm thử, vì vậy trạng thái là `CORE_READY_DSH_RUNTIME_UNVERIFIED`, không phải integration done.
+- Python tools: đã triển khai logic thật; smoke Core-to-Python đã pass với Python 3.12.9. Training/cloud vẫn là `NOT_RUN` khi chưa có dataset, weights hoặc credentials thật.
+- DeepSeek Harness: adapter dùng contract chính thức `apply(ctx)`, `inject = ['tools']`, `ctx.tools.register()` và Cordis Config schema. Bundle mới vẫn cần được cài lại và kiểm tra trên DSH Desktop thực tế, vì vậy trạng thái là `CORE_READY_DSH_RUNTIME_UNVERIFIED`, không phải integration done.
 - Drive/Gemini/Roboflow: gọi SDK thật và chỉ chạy khi có credentials/config. Annotation completeness của Roboflow cần evidence JSON có checksum nếu SDK không cung cấp bằng chứng đủ mạnh.
 
 Không có API key, workspace tuyệt đối, GPU hay project ID nào được hardcode.
@@ -49,11 +49,11 @@ Không cần activate virtualenv. Có thể chạy toàn bộ bằng:
 
 ## Cấu hình
 
-Copy `.env.example` sang `.env` cho công cụ quản lý môi trường của bạn, nhưng core không tự đọc hoặc commit `.env`. Tối thiểu:
+Đặt `.env` dùng chung trong `workspaceRoot` hoặc đặt `.env` riêng ngay trong thư mục của từng workspace (`<workspaceRoot>/<workspaceId>/.env`) để cấu hình/override biến cho đúng workspace đó. Core tự đọc file `.env` mà không thay đổi `process.env`. Với mỗi workspace, giá trị khác rỗng trong `<workspaceRoot>/<workspaceId>/.env` sẽ ghi đè biến ở `<workspaceRoot>/.env` và `process.env` khi chạy tool của workspace đó (riêng `PYTHON_EXECUTABLE` truyền trực tiếp qua plugin config vẫn có độ ưu tiên cao nhất). Tối thiểu:
 
 ```dotenv
 PYTHON_EXECUTABLE=py
-WORKSPACE_ROOT=./workspaces
+MLOPS_STATE_PATH=.mlops/state.sqlite
 GEMINI_API_KEY=
 GEMINI_MODEL=
 ROBOFLOW_API_KEY=
@@ -62,7 +62,7 @@ POLL_INTERVAL_SECONDS=30
 MLOPS_RUNTIME_AGENT_ROLE=data-agent
 ```
 
-Mỗi thư mục con của `WORKSPACE_ROOT` phải có `AGENTS.md`, `config.yaml` và cấu trúc:
+`workspaceRoot` không lấy từ chính file `.env`; giá trị này phải được host/DSH UI truyền vào để plugin biết file cần đọc ở đâu. Mỗi thư mục con của `workspaceRoot` phải có `AGENTS.md`, `config.yaml` (và tùy chọn `.env` riêng) cùng cấu trúc:
 
 ```text
 images/{incoming,processed,borderline,rejected}
@@ -73,7 +73,18 @@ runs/
 artifacts/
 ```
 
-Hai template không chứa dữ liệu thật nằm ở `examples/workspaces/`. Khi dùng, copy cả thư mục vào root đã chọn, tạo các thư mục runtime ở trên và sửa config. `defect-demo` cố ý để class placeholder cho đến khi team cung cấp taxonomy/rules.
+Có thể khởi tạo nhanh một workspace mới cho bất kỳ domain/loại đối tượng nào bằng lệnh CLI `init-workspace`:
+
+```powershell
+npm.cmd run cli -- init-workspace `
+  --workspace-root C:\mlops-workspaces `
+  --workspace oyster-v1 `
+  --domain oyster-mushroom `
+  --classes pinhead,young,mature `
+  --min-recall mature:0.85
+```
+
+Hai template mẫu không chứa dữ liệu thật nằm ở `examples/workspaces/` (`ganoderma-v1` là workspace demo nấm linh chi; `defect-demo` là template placeholder). Khi dùng template thủ công, copy cả thư mục vào root đã chọn, tạo các thư mục runtime ở trên và sửa config.
 
 Cloud config đặt Drive folder ID và Roboflow workspace/project ID trong `config.yaml`; secret không được đặt tại đó. Local mode dùng folder/dataset đã gán nhãn. Offline triage chỉ được ghi `source=local_rule` hoặc `manual`, không giả là Gemini.
 
@@ -97,9 +108,10 @@ Khi chạy qua plugin, tool luôn nhận request JSON qua stdin. Báo cáo môi 
 
 ## Trusted CLI và approval
 
-Tạo run trước khi gọi tool:
+Khởi tạo workspace (tùy chọn) và tạo run trước khi gọi tool:
 
 ```powershell
+npm.cmd run cli -- init-workspace --workspace-root C:\mlops-workspaces --workspace ganoderma-v1 --domain ganoderma-growth-stage --classes primordium,fruiting,maturing,harvest_ready --min-recall harvest_ready:0.85
 npm.cmd run cli -- create-run --workspace-root C:\mlops-workspaces --workspace ganoderma-v1 --run r_01
 ```
 
@@ -164,7 +176,7 @@ Cloud mode cần credentials test và project ID thật. Drive có pagination, r
 
 ## Tích hợp DeepSeek Harness
 
-Repository là một DSH Bundle: `package.json` khai báo `dsh.bundle` và `cordis.patch.yml` mount plugin bằng package name. Bundle lấy `WORKSPACE_ROOT`, `MLOPS_STATE_PATH`, `PYTHON_EXECUTABLE` và `MLOPS_RUNTIME_AGENT_ROLE` từ environment lúc profile khởi động; không hardcode cấu hình máy đích.
+Repository là một DSH Bundle: `package.json` khai báo `dsh.bundle` và `cordis.patch.yml` mount plugin bằng package name. Bundle được cài ở trạng thái tắt để không lỗi khi máy đích chưa chọn workspace.
 
 Trên máy đã cài DSH, nên pin đúng commit thay vì cài trực tiếp nhánh đang thay đổi:
 
@@ -176,16 +188,15 @@ dsh --profile web
 
 Git install nhận source nên chạy script `prepare` để build TypeScript. Với pnpm 10 trở lên, lần cài đầu có thể bị chặn và in hướng dẫn `allowBuilds`; chỉ cho phép build sau khi đã kiểm tra source, rồi chạy lại lệnh add. Sau khi add/update/remove bundle, restart profile.
 
-DSH đọc environment kế thừa và có thể đọc `.env` ở thư mục gọi lệnh hoặc `$DSH_HOME/.env`. Tối thiểu cần:
+Sau khi cài, mở Plugins UI, chọn `mlops-pipeline-plugin`, nhập `workspaceRoot` bằng đường dẫn tuyệt đối, lưu cấu hình rồi bật plugin. Plugin sẽ đọc `<workspaceRoot>/.env`; không cần đặt `WORKSPACE_ROOT` trong file này:
 
 ```dotenv
-WORKSPACE_ROOT=D:/mlops-workspaces
-MLOPS_STATE_PATH=D:/mlops-workspaces/.mlops/state.sqlite
+MLOPS_STATE_PATH=.mlops/state.sqlite
 PYTHON_EXECUTABLE=D:/path/to/mlops-pipeline-plugin/.venv/Scripts/python.exe
 MLOPS_RUNTIME_AGENT_ROLE=data-agent
 ```
 
-Mỗi bundle instance hiện mount một trusted runtime role. Giá trị hợp lệ là `data-agent`, `trainer-agent` hoặc `evaluator-agent`; model không thể tự chọn role qua tool arguments.
+Thứ tự ưu tiên khi khởi động Core là cấu hình nhập trực tiếp trong UI/config, environment của tiến trình DSH, `<workspaceRoot>/.env`, rồi giá trị mặc định. Khi chạy tool cho một workspace cụ thể, các giá trị khác rỗng trong `<workspaceRoot>/<workspaceId>/.env` sẽ override biến từ root/process cho đúng workspace đó. Path tương đối trong `.env` được resolve từ thư mục chứa file `.env` tương ứng. Mỗi bundle instance hiện mount một trusted runtime role; mặc định là `data-agent`, các giá trị hợp lệ khác là `trainer-agent` và `evaluator-agent`. Model không thể tự chọn role qua tool arguments.
 
 ### Nạp source cục bộ bằng patch
 

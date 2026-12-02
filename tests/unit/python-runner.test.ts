@@ -21,3 +21,13 @@ test('runner reports subprocess spawn failure', async () => {
   const runner = new PythonRunner({ executable: path.join(root, 'does-not-exist.exe'), pluginRoot: root })
   await assert.rejects(runner.run('tests/fixtures/fake_tool.mjs', { ...base, data: { action: 'ok' } }, 5_000), (error: unknown) => error instanceof PluginError && error.code === 'SUBPROCESS_SPAWN_FAILED')
 })
+
+test('runner passes the resolved workspace environment to a tool subprocess', async () => {
+  const runner = new PythonRunner({
+    executable: process.execPath,
+    pluginRoot: root,
+    environment: { MLOPS_TEST_WORKSPACE_VALUE: 'from-workspace-env' },
+  })
+  const result = await runner.run('tests/fixtures/fake_tool.mjs', { ...base, data: { action: 'env' } }, 5_000)
+  assert.equal(result.terminal.data.value, 'from-workspace-env')
+})

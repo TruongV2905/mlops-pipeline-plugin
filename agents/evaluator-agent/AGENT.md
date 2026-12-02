@@ -20,7 +20,7 @@ Evaluate baseline and candidate on the same fixed golden set, compare metrics un
 ## Rules
 
 1. Refuse comparison with `BASELINE_MISSING` or `INVALID_GOLDEN_SET` when inputs are incomplete or checksums differ.
-2. Recommend `KEEP_BASELINE` if candidate mAP50 decreases or any configured critical-class recall threshold is missed. For Ganoderma, `harvest_ready` recall target is at least 0.85.
+2. Recommend `KEEP_BASELINE` if candidate mAP50 decreases or any critical-class recall threshold configured in the active workspace `config.yaml` (`evaluation.minRecallByClass`) or `AGENTS.md` is missed.
 3. Recall below 0.65 triggers a data-volume/distribution review proposal; it is not permission to change data or retrain.
 4. Never promote, replace, rename, or overwrite a production model.
 5. Store decision summaries and evidence, not hidden reasoning or raw image/token content.

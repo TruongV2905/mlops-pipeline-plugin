@@ -6,9 +6,16 @@ import { redactText } from './redaction.js'
 
 export interface PythonRunnerOptions {
   executable?: string
+  executableLocked?: boolean
   pluginRoot: string
+  environment?: NodeJS.ProcessEnv
   maxStdoutBytes?: number
   maxStderrBytes?: number
+}
+
+export interface PythonRunOverrides {
+  environment?: NodeJS.ProcessEnv
+  executable?: string
 }
 
 export interface PythonToolRequest {
@@ -33,18 +40,32 @@ export class PythonRunner {
     this.maxStderrBytes = options.maxStderrBytes ?? 1024 * 1024
   }
 
-  run(scriptRelativePath: string, request: PythonToolRequest, timeoutMs: number, signal?: AbortSignal, onEvent?: (event: EventEnvelope) => void): Promise<ToolExecutionResult> {
+  run(
+    scriptRelativePath: string,
+    request: PythonToolRequest,
+    timeoutMs: number,
+    signal?: AbortSignal,
+    onEvent?: (event: EventEnvelope) => void,
+    overrides?: PythonRunOverrides,
+  ): Promise<ToolExecutionResult> {
     const script = path.resolve(this.options.pluginRoot, scriptRelativePath)
+    const executable = !this.options.executableLocked && overrides?.executable ? overrides.executable : this.executable
     return new Promise((resolve, reject) => {
       const started = Date.now()
       let child: ChildProcessWithoutNullStreams
       try {
-        child = spawn(this.executable, [script], {
+        child = spawn(executable, [script], {
           cwd: this.options.pluginRoot,
           shell: false,
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'pipe'],
-          env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' },
+          env: {
+            ...process.env,
+            ...this.options.environment,
+            ...overrides?.environment,
+            PYTHONIOENCODING: 'utf-8',
+            PYTHONUNBUFFERED: '1',
+          },
         })
       } catch (error) {
         reject(new PluginError('SUBPROCESS_SPAWN_FAILED', error instanceof Error ? error.message : String(error)))

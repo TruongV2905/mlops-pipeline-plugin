@@ -22,7 +22,7 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig): Prom
   const disposers: Array<() => void> = []
   try {
     for (const definition of core.registry.list()) {
-      if (!definition.allowedAgents.includes(config.runtimeAgentRole)) continue
+      if (!definition.allowedAgents.includes(core.runtimeAgentRole)) continue
       const parameters: JsonSchema = {
         type: 'object',
         properties: {
@@ -48,7 +48,7 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig): Prom
           const run = core.store.getRun(workspaceId, runId)
           if (!run) throw new Error(`Run ${runId} was not created by the MLOps orchestrator`)
           const result = await core.orchestrator.callTool(
-            workspaceId, runId, config.runtimeAgentRole, definition.name, input as JsonObject,
+            workspaceId, runId, core.runtimeAgentRole, definition.name, input as JsonObject,
             typeof approvalId === 'string' ? approvalId : undefined, exec.signal,
           )
           return result.terminal.data

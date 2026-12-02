@@ -114,7 +114,9 @@ Một workspace hợp lệ có dạng:
 
 ```text
 <WORKSPACE_ROOT>/
+├── .env                 # Biến môi trường dùng chung (tùy chọn)
 └── <workspaceId>/
+    ├── .env             # Biến môi trường override riêng cho workspace này (tùy chọn)
     ├── AGENTS.md
     ├── config.yaml
     ├── images/
@@ -151,8 +153,7 @@ File `.env.example` là danh sách tham khảo:
 
 ```dotenv
 PYTHON_EXECUTABLE=py
-WORKSPACE_ROOT=./workspaces
-MLOPS_STATE_PATH=./workspaces/.mlops/state.sqlite
+MLOPS_STATE_PATH=.mlops/state.sqlite
 MLOPS_RUNTIME_AGENT_ROLE=data-agent
 GEMINI_API_KEY=
 GEMINI_MODEL=
@@ -163,10 +164,11 @@ POLL_INTERVAL_SECONDS=30
 
 Lưu ý:
 
-- Core không tự động đọc file `.env`.
-- Host hoặc hệ thống triển khai phải nạp biến môi trường và map chúng vào plugin config.
+- Core tự động đọc `<workspaceRoot>/.env` khi khởi động và `ToolRegistry` đọc thêm `<workspaceRoot>/<workspaceId>/.env` cho đúng workspace đang chạy tool mà không ghi vào `process.env`.
+- `workspaceRoot` phải đến từ host/DSH UI vì plugin cần root trước khi có thể tìm `.env`.
+- Ở cấp khởi động Core, cấu hình trực tiếp ưu tiên cao nhất, sau đó là environment tiến trình, `<workspaceRoot>/.env`, rồi mặc định. Ở cấp chạy tool của một workspace, các giá trị khác rỗng trong `<workspaceId>/.env` sẽ override biến root/process cho workspace đó.
 - CLI nhận workspace root bằng `--workspace-root`; state path tùy chọn bằng `--state`.
-- DSH composition truyền `workspaceRoot`, `statePath`, `pythonExecutable` và `runtimeAgentRole` trực tiếp.
+- DSH composition chỉ bắt buộc truyền `workspaceRoot`; các giá trị còn lại có thể lấy từ `.env`.
 - Không commit `.env`, credential JSON hoặc token.
 
 ## 6. SQLite và tính bền vững
@@ -194,7 +196,7 @@ CLI tạo một Core cho mỗi lệnh, thực hiện thao tác rồi đóng data
 
 ### 7.2. DSH host
 
-DSH host nạp build output của plugin và cung cấp `workspaceRoot`, `statePath`, `pythonExecutable` cùng `runtimeAgentRole`. Mỗi adapter mount cần một role đáng tin cậy. Cơ chế load và scope phải theo đúng release DSH thực tế.
+DSH host nạp build output của plugin và cung cấp `workspaceRoot`. Core đọc cấu hình còn lại từ config trực tiếp, environment hoặc `<workspaceRoot>/.env`. Mỗi adapter mount cần một role đáng tin cậy. Cơ chế load và scope phải theo đúng release DSH thực tế.
 
 ### 7.3. Local mode
 

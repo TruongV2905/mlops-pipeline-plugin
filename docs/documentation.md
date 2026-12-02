@@ -61,15 +61,21 @@ Nếu máy chỉ có launcher `py` nhưng chưa cài interpreter, integration te
 
 ### 2.3. Tạo workspace
 
-Sao chép một template:
+Cách nhanh nhất cho bất kỳ domain hoặc loại đối tượng nào là dùng lệnh `init-workspace` để tạo đủ thư mục runtime, `config.yaml`, `AGENTS.md` và `.env` mẫu cho đúng workspace đó:
+
+```powershell
+npm.cmd run cli -- init-workspace `
+  --workspace-root C:\mlops-workspaces `
+  --workspace oyster-v1 `
+  --domain oyster-mushroom `
+  --classes pinhead,young,mature `
+  --min-recall mature:0.85
+```
+
+Hoặc sao chép workspace demo `ganoderma-v1` (nấm linh chi) / `defect-demo` từ `examples/workspaces/` rồi tạo các thư mục runtime còn thiếu:
 
 ```powershell
 Copy-Item -Recurse .\examples\workspaces\ganoderma-v1 C:\mlops-workspaces\ganoderma-v1
-```
-
-Tạo các thư mục runtime còn thiếu:
-
-```powershell
 $workspace = 'C:\mlops-workspaces\ganoderma-v1'
 $directories = @(
   'images\incoming',
@@ -88,7 +94,7 @@ foreach ($directory in $directories) {
 }
 ```
 
-Sau đó sửa `config.yaml` và `AGENTS.md` theo domain thật.
+Sau đó kiểm tra lại `config.yaml`, `AGENTS.md` và `.env` của workspace theo domain thật.
 
 ## 3. Cấu hình workspace
 
@@ -141,26 +147,38 @@ Quy tắc cấu hình:
 
 ## 4. Biến môi trường
 
-Thiết lập trong PowerShell hiện tại:
+Có thể đặt `.env` dùng chung tại root (`C:\mlops-workspaces\.env`) và/hoặc `.env` riêng ngay trong thư mục của từng workspace (`C:\mlops-workspaces\<workspaceId>\.env`):
 
-```powershell
-$env:PYTHON_EXECUTABLE = (Resolve-Path .\.venv\Scripts\python.exe).Path
-$env:WORKSPACE_ROOT = 'C:\mlops-workspaces'
-$env:MLOPS_STATE_PATH = 'C:\mlops-workspaces\.mlops\state.sqlite'
-$env:MLOPS_RUNTIME_AGENT_ROLE = 'data-agent'
-$env:GEMINI_API_KEY = '<secret-from-secure-store>'
-$env:GEMINI_MODEL = '<configured-model-name>'
-$env:ROBOFLOW_API_KEY = '<secret-from-secure-store>'
-$env:GOOGLE_APPLICATION_CREDENTIALS = 'C:\secure\service-account.json'
+```dotenv
+PYTHON_EXECUTABLE=py
+MLOPS_STATE_PATH=.mlops/state.sqlite
+MLOPS_RUNTIME_AGENT_ROLE=data-agent
+GEMINI_API_KEY=
+GEMINI_MODEL=
+ROBOFLOW_API_KEY=
+GOOGLE_APPLICATION_CREDENTIALS=C:/secure/service-account.json
 ```
 
 Chỉ thiết lập biến cloud thực sự cần dùng. Không lưu giá trị thật vào `.env.example`, source, tài liệu hoặc command history dùng chung.
 
-Core không tự đọc `.env`; nếu dùng file `.env`, host bên ngoài phải chịu trách nhiệm nạp an toàn.
+Core tự đọc `<workspaceRoot>/.env` khi khởi tạo, và mỗi lần chạy tool cho một `workspaceId`, Registry tự đọc thêm `<workspaceRoot>/<workspaceId>/.env` (được bảo vệ chống symlink escape) mà không ghi vào `process.env`. Giá trị khác rỗng trong `<workspaceId>/.env` sẽ ghi đè biến ở `<workspaceRoot>/.env` và `process.env` cho đúng workspace đó (các dòng để trống như `GEMINI_API_KEY=` bị bỏ qua để không xóa cấu hình chung). Đường dẫn tương đối của `GOOGLE_APPLICATION_CREDENTIALS` hoặc `PYTHON_EXECUTABLE` trong `<workspaceId>/.env` được resolve theo thư mục workspace đó. Riêng `config` truyền trực tiếp vào plugin (`workspaceRoot`, `statePath`, `pythonExecutable`, `runtimeAgentRole`) vẫn có độ ưu tiên cao nhất. Không đặt `WORKSPACE_ROOT` trong file `.env`: truyền đường dẫn root bằng `--workspace-root`, TypeScript config hoặc trường `workspaceRoot` trong DSH UI.
 
 ## 5. Sử dụng Trusted CLI
 
-CLI hỗ trợ năm lệnh: `create-run`, `transition`, `approve`, `deny`, `status`.
+CLI hỗ trợ sáu lệnh: `init-workspace`, `create-run`, `transition`, `approve`, `deny`, `status`.
+
+### 5.0. Khởi tạo workspace
+
+```powershell
+npm.cmd run cli -- init-workspace `
+  --workspace-root C:\mlops-workspaces `
+  --workspace oyster-v1 `
+  --domain oyster-mushroom `
+  --classes pinhead,young,mature `
+  --min-recall mature:0.85
+```
+
+Các tùy chọn hỗ trợ: `--domain`, `--classes` (phân cách dấu phẩy), `--mode` (`local` hoặc `cloud`), `--automation`, `--drive-folder-id`, `--roboflow-workspace`, `--roboflow-project`, `--allow-cpu`, `--max-epochs`, `--max-batch`, `--max-image-size`, `--max-retries`, `--min-map50`, `--min-recall` (dạng `class:score,...`), `--polling-interval`, `--negative-images`, `--min-samples`. Lệnh chỉ tạo thư mục/file còn thiếu và không ghi đè `config.yaml`, `AGENTS.md` hoặc `.env` đã tồn tại.
 
 ### 5.1. Tạo run
 
@@ -368,7 +386,7 @@ User click hoặc thông báo ngoài hệ thống không thay thế evidence. N�
 | Tool | Input chính | Approval | Ghi chú |
 | --- | --- | --- | --- |
 | `eval_golden_set` | model, golden YAML/checksum, config, role | Không | Role baseline hoặc candidate |
-| `compare_models` | baseline, candidate, className? | Không | Core thay metric caller bằng dữ liệu persist |
+| `compare_models` | baseline, candidate, className? | Không | Core thay metric caller bằng dữ liệu persist; kiểm tra toàn bộ `minRecallByClass` nếu bỏ qua `className` |
 | `query_run_stats` | `limit?`, `includeEvents?` | Không | Không chấp nhận SQL tùy ý |
 | `generate_report` | comparison, evaluation, destination | Không | Tạo JSON/Markdown, không promote |
 
@@ -436,7 +454,7 @@ Agent contract mô tả role, input/output, tool được phép, điều kiện 
 
 ## 13. Tích hợp DeepSeek Harness
 
-Plugin export Cordis module từ `dist/src/index.js`. Repository đồng thời khai báo DSH Bundle trong `package.json`; `cordis.patch.yml` mount package và đọc cấu hình từ environment.
+Plugin export Cordis module từ `dist/src/index.js`. Repository đồng thời khai báo DSH Bundle trong `package.json`; `cordis.patch.yml` cài component ở trạng thái tắt để người dùng chọn workspace trước khi khởi động.
 
 Cài trực tiếp từ GitHub bằng commit đã pin:
 
@@ -447,6 +465,13 @@ dsh --profile web
 ```
 
 Nếu pnpm chặn script `prepare` của Git dependency, đọc package key mà DSH/pnpm in ra, chỉ thêm package đó vào `allowBuilds` sau khi kiểm tra source, rồi chạy lại lệnh cài. Restart profile sau khi thay đổi bundle.
+
+Trong Plugins UI:
+
+1. Mở `mlops-pipeline-plugin`.
+2. Nhập đường dẫn tuyệt đối vào `workspaceRoot`, ví dụ `C:/mlops-workspaces`.
+3. Có thể để trống `statePath`, `pythonExecutable` và `runtimeAgentRole` nếu đã khai báo trong `<workspaceRoot>/.env`.
+4. Lưu rồi bật component.
 
 Để nạp build local bằng patch thay vì cài bundle, dùng cấu hình:
 
@@ -579,7 +604,7 @@ Kiểm tra:
 - đã chạy `npm.cmd run build`;
 - path tới `dist/src/index.js` là absolute path hợp lệ;
 - DSH release tương thích Node.js hiện tại;
-- config có `workspaceRoot` và `runtimeAgentRole`;
+- config có `workspaceRoot`; role hợp lệ được lấy từ config, environment hoặc `.env`;
 - không dùng manifest hoặc API tự suy đoán từ release khác.
 
 ## 16. Quy tắc an toàn cho operator
