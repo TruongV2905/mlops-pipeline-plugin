@@ -10,9 +10,18 @@ import { createWorkspace } from '../helpers.js'
 test('DSH adapter registers the public catalog through ctx.tools.register and disposes it', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'mlops-dsh-')); await createWorkspace(root)
   await writeFile(path.join(root, '.env'), 'MLOPS_RUNTIME_AGENT_ROLE=evaluator-agent\nMLOPS_STATE_PATH=:memory:\nMLOPS_TEST_WORKSPACE_VALUE=loaded-by-core\n', 'utf8')
-  const registered: string[] = []; let disposer: (() => void) | undefined
+  const registered: Array<{ name: string; render: (args: unknown, value: unknown) => Array<{ type: 'text'; text: string }> }> = []
+  let disposer: (() => void) | undefined
   const ctx = {
-    tools: { register(definition: { name: string }) { registered.push(definition.name); return () => { registered.splice(registered.indexOf(definition.name), 1) } } },
+    tools: {
+      register(definition: { name: string; output: { render: (args: unknown, value: unknown) => Array<{ type: 'text'; text: string }> } }) {
+        registered.push({ name: definition.name, render: definition.output.render })
+        return () => {
+          const idx = registered.findIndex((item) => item.name === definition.name)
+          if (idx >= 0) registered.splice(idx, 1)
+        }
+      },
+    },
     effect(factory: () => void | (() => void)) { disposer = factory() || undefined },
   } as unknown as DshContext
   const oldRole = process.env.MLOPS_RUNTIME_AGENT_ROLE
@@ -24,6 +33,16 @@ test('DSH adapter registers the public catalog through ctx.tools.register and di
     await new Promise((resolve) => setImmediate(resolve))
     assert.equal(core.runtimeAgentRole, 'evaluator-agent')
     assert.equal(registered.length, TOOL_DEFINITIONS.filter((item) => item.allowedAgents.includes('evaluator-agent')).length)
+    const evalTool = registered.find((item) => item.name === 'eval_golden_set')
+    assert.ok(evalTool)
+    const rendered = evalTool.render({ workspaceId: 'ganoderma-v1', runId: 'r1' }, {
+      modelRole: 'candidate',
+      goldenChecksum: 'abc',
+      artifactRef: 'art_1',
+      metrics: { map50: 0.8, confusionMatrix: Array.from({ length: 20 }, () => Array(20).fill(1)) },
+    })
+    assert.equal(rendered[0]?.text.includes('confusionMatrix'), false)
+    assert.equal(rendered[0]?.text.includes('art_1'), true)
     const result = await core.runner.run('tests/fixtures/fake_tool.mjs', {
       schemaVersion: '1.0',
       type: 'TOOL_REQUEST',

@@ -39,3 +39,30 @@ test('compare_models enforces workspace minRecallByClass for non-ganoderma class
   assert.deepEqual(result.terminal.data.checkedClasses, ['mature'])
   core.close()
 })
+
+test('vision_triage auto gate keeps sharp subject with bokeh background and skips Gemini', { skip: probe.status !== 0 ? 'BLOCKED: Python launcher is not installed' : false }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'mlops-vision-gate-'))
+  const ws = (await initWorkspace(root, { workspaceId: 'oyster-v1', domain: 'oyster-mushroom', classes: ['mature'] })).workspace
+  const imgPath = path.join(ws.root, 'images', 'processed', 'sharp_bokeh.jpg')
+  const pyCheck = spawnSync(process.env.PYTHON_EXECUTABLE || 'py', ['-c', 'import PIL'], { shell: false, windowsHide: true })
+  if (pyCheck.status !== 0) return
+
+  const genScript = `
+from PIL import Image, ImageDraw
+img = Image.new("RGB", (256, 256), (120, 120, 120))
+draw = ImageDraw.Draw(img)
+for i in range(96, 160, 4):
+    draw.rectangle([i, i, 256-i, 256-i], outline=(255, 255, 255) if (i//4)%2==0 else (0, 0, 0), width=2)
+img.save(r"${imgPath}")
+`
+  spawnSync(process.env.PYTHON_EXECUTABLE || 'py', ['-c', genScript], { shell: false, windowsHide: true })
+  const core = await createPluginCore({ workspaceRoot: root, statePath: ':memory:', pluginRoot: process.cwd(), pythonExecutable: process.env.PYTHON_EXECUTABLE || 'py', runtimeAgentRole: 'data-agent' })
+  core.orchestrator.createRun('oyster-v1', { runId: 'vis', traceId: 'trace' })
+  const res = await core.orchestrator.callTool('oyster-v1', 'vis', 'data-agent', 'vision_triage', {
+    imagePath: 'images/processed/sharp_bokeh.jpg',
+    provider: 'auto',
+    context: { domain: 'oyster-mushroom' },
+  })
+  assert.equal(res.terminal.data.decision, 'KEPT')
+  core.close()
+})

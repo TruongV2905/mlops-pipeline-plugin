@@ -9,6 +9,7 @@ import { Orchestrator } from './orchestrator.js'
 import { PythonRunner } from './python-runner.js'
 import { ToolRegistry } from './registry.js'
 import { StateStore } from './state-store.js'
+import { createTokenManagementServices, type TokenManagementServices } from './token-management/index.js'
 import { WorkspaceRegistry } from './workspace.js'
 import type { DshContext } from './adapters/dsh.js'
 import type { AgentId } from './contracts.js'
@@ -41,6 +42,7 @@ export interface PluginCore {
   runner: PythonRunner
   registry: ToolRegistry
   orchestrator: Orchestrator
+  tokenManagement: TokenManagementServices
   runtimeAgentRole: AgentId
   close(): void
 }
@@ -63,15 +65,16 @@ export async function createPluginCore(config: PluginConfig): Promise<PluginCore
   const store = new StateStore(statePath)
   const events = new EventBus(store)
   const approvals = new ApprovalGate(store)
+  const tokenManagement = createTokenManagementServices({ pluginRoot, store, events, approvals })
   const runner = new PythonRunner({
     pluginRoot,
     environment,
     executableLocked: Boolean(directExecutable),
     ...(pythonExecutable ? { executable: pythonExecutable } : {}),
   })
-  const registry = new ToolRegistry(workspaces, runner, approvals, events, store)
+  const registry = new ToolRegistry(workspaces, runner, approvals, events, store, undefined, tokenManagement)
   const orchestrator = new Orchestrator(store, events, registry, workspaces)
-  return { workspaces, store, events, approvals, runner, registry, orchestrator, runtimeAgentRole, close: () => store.close() }
+  return { workspaces, store, events, approvals, runner, registry, orchestrator, tokenManagement, runtimeAgentRole, close: () => store.close() }
 }
 
 export async function apply(ctx: DshContext, config: PluginConfig): Promise<void> {
@@ -95,4 +98,5 @@ function parseAgentRole(value: string): AgentId {
 export * from './contracts.js'
 export * from './errors.js'
 export * from './tool-catalog.js'
-export { initWorkspace, type InitWorkspaceOptions, type InitWorkspaceResult } from './workspace.js'
+export * from './token-management/index.js'
+export { initWorkspace, resolveTokenManagementConfig, DEFAULT_TOKEN_MANAGEMENT_CONFIG, type InitWorkspaceOptions, type InitWorkspaceResult } from './workspace.js'

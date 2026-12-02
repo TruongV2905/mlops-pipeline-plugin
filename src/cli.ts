@@ -66,7 +66,26 @@ async function main(): Promise<void> {
     if (command === 'status') {
       console.log(JSON.stringify(core.store.listRuns(required('workspace')), null, 2)); return
     }
-    throw new Error('Usage: init-workspace | create-run | transition | approve | deny | status')
+    if (command === 'usage') {
+      const workspaceId = required('workspace')
+      const runId = args.get('run')
+      const summary = core.tokenManagement.usage.summarize(workspaceId, runId)
+      const grants = runId ? core.store.sumBudgetGrants(workspaceId, runId) : 0
+      const activeReservations = runId ? core.store.sumActiveBudgetReservations(workspaceId, runId) : 0
+      console.log(JSON.stringify({ summary, extraBudgetGrants: grants, activeReservations }, null, 2))
+      return
+    }
+    if (command === 'grant-budget') {
+      const workspaceId = required('workspace')
+      const runId = required('run')
+      const approvalId = required('approval')
+      const extraTokens = parseNumberArg('extra-tokens', true)
+      const traceId = args.get('trace') ?? `cli_${runId}`
+      const granted = core.tokenManagement.budget.approveBudgetIncrease(workspaceId, runId, traceId, approvalId, extraTokens)
+      console.log(JSON.stringify(granted, null, 2))
+      return
+    }
+    throw new Error('Usage: init-workspace | create-run | transition | approve | deny | status | usage | grant-budget')
   } finally { core.close() }
 }
 

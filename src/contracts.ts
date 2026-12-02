@@ -12,11 +12,17 @@ export const EVENT_TYPES = [
   'TOOL_ERROR',
   'RUN_STATUS',
   'HANDOFF',
+  'TOKEN_USAGE_RECORDED',
+  'TOKEN_BUDGET_WARNING',
+  'TOKEN_BUDGET_PAUSED',
+  'CONTEXT_COMPACTED',
+  'VISION_CACHE_HIT',
+  'LLM_SKIPPED',
 ] as const
 
 export type EventType = (typeof EVENT_TYPES)[number]
 export type AgentId = 'data-agent' | 'trainer-agent' | 'evaluator-agent'
-export type ApprovalPolicy = 'never' | 'dataset-version' | 'start-training' | 'retry-training'
+export type ApprovalPolicy = 'never' | 'dataset-version' | 'start-training' | 'retry-training' | 'budget-increase'
 export type WorkspaceMode = 'local' | 'cloud'
 
 export interface JsonObject {
@@ -107,6 +113,48 @@ export interface EvaluationThresholds {
   minRecallByClass: Record<string, number>
 }
 
+export interface TokenManagementConfig {
+  enabled: boolean
+  mode: 'observe' | 'enforce'
+  run: {
+    softLimit: number
+    hardLimit: number
+  }
+  agents: Partial<Record<AgentId | 'orchestrator', number>>
+  execution: {
+    maxLlmCalls: number
+    maxAgentIterations: number
+    maxOutputTokensPerCall: number
+  }
+  context: {
+    maxContextTokens: number
+    compactAtTokens: number
+    preserveRecentMessages: number
+    summaryMaxTokens: number
+  }
+  vision: {
+    localQualityGate: 'shadow' | 'enabled' | 'disabled'
+    cacheEnabled: boolean
+    uncertainAction: 'vision_or_manual_review' | 'manual_review'
+    maxInferenceDim: number
+    inferenceJpegQuality: number
+    blurRejectThreshold: number
+    blurUncertainThreshold: number
+    nearDuplicateHammingThreshold: number
+    cacheTtlSeconds: number
+  }
+  overflow: {
+    pauseOnHardLimit: boolean
+    requireApprovalForIncrease: boolean
+  }
+  routing: {
+    enabled: boolean
+    lightweightModel?: string
+    primaryModel?: string
+    providerPromptCaching: boolean
+  }
+}
+
 export interface WorkspaceConfig {
   workspaceId: string
   domain: string
@@ -128,6 +176,7 @@ export interface WorkspaceConfig {
   pollingIntervalSeconds: number
   negativeImagesAllowed: boolean
   minSamplesPerClass: number
+  tokenManagement?: TokenManagementConfig
 }
 
 export interface JsonSchema {

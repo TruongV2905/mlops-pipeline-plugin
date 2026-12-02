@@ -1,0 +1,155 @@
+{
+  "schemaVersion": "1.0",
+  "generatedAt": "2026-12-02T06:21:18.766Z",
+  "provenance": "SIMULATED_DETERMINISTIC_BENCHMARK",
+  "note": "Context, tool schema, output compaction, and session compaction sizes are measured directly from repository modules. Vision model tokens are deterministic fixture estimates (chars/4 and tile estimate), NOT live Gemini billed usage.",
+  "liveProviderCoveragePct": 0,
+  "staticMeasurements": {
+    "context": {
+      "data-agent": {
+        "rawFullTokens": 1086,
+        "selectedTokens": 920,
+        "selectedSkills": [
+          "vision-triage"
+        ],
+        "omittedCount": 1
+      },
+      "trainer-agent": {
+        "rawFullTokens": 762,
+        "selectedTokens": 799,
+        "selectedSkills": [
+          "yolo-self-healing"
+        ],
+        "omittedCount": 0
+      },
+      "evaluator-agent": {
+        "rawFullTokens": 710,
+        "selectedTokens": 747,
+        "selectedSkills": [
+          "model-diagnosis"
+        ],
+        "omittedCount": 0
+      }
+    },
+    "toolSchemas": {
+      "data-agent": {
+        "fullTokens": 1090,
+        "selectedTokens": 334,
+        "fullCount": 12,
+        "selectedCount": 4
+      },
+      "trainer-agent": {
+        "fullTokens": 519,
+        "selectedTokens": 404,
+        "fullCount": 6,
+        "selectedCount": 5
+      },
+      "evaluator-agent": {
+        "fullTokens": 566,
+        "selectedTokens": 503,
+        "fullCount": 5,
+        "selectedCount": 5
+      }
+    },
+    "sessionCompaction": {
+      "beforeEstimatedTokens": 2456,
+      "afterEstimatedTokens": 510,
+      "droppedTurnCount": 24,
+      "retainedTurnCount": 8
+    }
+  },
+  "scenarios": {
+    "batch_20_cold": {
+      "images": 20,
+      "duplicates": 2,
+      "localAutoResolved": 12,
+      "warmCache": false,
+      "baseline": {
+        "inputTokens": 134388,
+        "outputTokens": 1060,
+        "totalTokens": 135448,
+        "llmAndVisionRequests": 23,
+        "imagesSentToVision": 20,
+        "rawToolOutputTokens": 4015
+      },
+      "candidate": {
+        "inputTokens": 7984,
+        "outputTokens": 570,
+        "totalTokens": 8554,
+        "llmAndVisionRequests": 7,
+        "imagesSentToVision": 6,
+        "compactedToolOutputTokens": 641
+      },
+      "savingsPct": 93.68
+    },
+    "batch_100_cold": {
+      "images": 100,
+      "duplicates": 15,
+      "localAutoResolved": 60,
+      "warmCache": false,
+      "baseline": {
+        "inputTokens": 640573,
+        "outputTokens": 3860,
+        "totalTokens": 644433,
+        "llmAndVisionRequests": 103,
+        "imagesSentToVision": 100,
+        "rawToolOutputTokens": 7640
+      },
+      "candidate": {
+        "inputTokens": 19501,
+        "outputTokens": 1235,
+        "totalTokens": 20736,
+        "llmAndVisionRequests": 26,
+        "imagesSentToVision": 25,
+        "compactedToolOutputTokens": 644
+      },
+      "savingsPct": 96.78
+    },
+    "batch_100_warm": {
+      "images": 100,
+      "duplicates": 15,
+      "localAutoResolved": 60,
+      "warmCache": true,
+      "baseline": {
+        "inputTokens": 640573,
+        "outputTokens": 3860,
+        "totalTokens": 644433,
+        "llmAndVisionRequests": 103,
+        "imagesSentToVision": 100,
+        "rawToolOutputTokens": 7640
+      },
+      "candidate": {
+        "inputTokens": 4351,
+        "outputTokens": 360,
+        "totalTokens": 4711,
+        "llmAndVisionRequests": 1,
+        "imagesSentToVision": 0,
+        "compactedToolOutputTokens": 644
+      },
+      "savingsPct": 99.27
+    },
+    "stress_820_cold": {
+      "images": 820,
+      "duplicates": 120,
+      "localAutoResolved": 500,
+      "warmCache": false,
+      "baseline": {
+        "inputTokens": 5195230,
+        "outputTokens": 29060,
+        "totalTokens": 5224290,
+        "llmAndVisionRequests": 823,
+        "imagesSentToVision": 820,
+        "rawToolOutputTokens": 39257
+      },
+      "candidate": {
+        "inputTokens": 125552,
+        "outputTokens": 7360,
+        "totalTokens": 132912,
+        "llmAndVisionRequests": 201,
+        "imagesSentToVision": 200,
+        "compactedToolOutputTokens": 645
+      },
+      "savingsPct": 97.46
+    }
+  }
+}

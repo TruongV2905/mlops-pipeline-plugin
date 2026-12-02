@@ -130,7 +130,14 @@ npm.cmd run cli -- approve `
   --ttl-seconds 900
 ```
 
-Action approval là `dataset-version`, `start-training`, hoặc `retry-training`. Approval hết hạn, sai binding, denied hoặc replay đều bị chặn trước subprocess. LLM không có API tự cấp approval.
+Action approval là `dataset-version`, `start-training`, `retry-training`, hoặc `budget-increase`. Approval hết hạn, sai binding, denied hoặc replay đều bị chặn trước subprocess. LLM không có API tự cấp approval.
+
+Để xem token usage và áp dụng tăng budget (sau khi đã `approve --action budget-increase`):
+
+```powershell
+npm.cmd run cli -- usage --workspace-root C:\mlops-workspaces --workspace ganoderma-v1 --run r_01
+npm.cmd run cli -- grant-budget --workspace-root C:\mlops-workspaces --workspace ganoderma-v1 --run r_01 --approval <approval-id> --extra-tokens 10000
+```
 
 ## Tool contract public
 
@@ -152,7 +159,7 @@ Catalog/schema runtime xuất bởi `core.registry.list()` và định nghĩa �
 - Data: `scan_images`, `drive_list`, `drive_download`, `drive_upload`, `process_images`, `vision_triage`, `roboflow_upload`, `verify_batch`, `generate_version`, `export_yolo`, `audit_dataset`.
 - Trainer: `probe_hardware`, `start_training`, `stop_training`, `read_stderr`, `propose_heal_config`.
 - Evaluator: `eval_golden_set`, `compare_models`, `query_run_stats`, `generate_report`.
-- Smoke: `hello_world`.
+- Chung / Smoke / Artifact: `hello_world`, `read_tool_artifact`.
 
 `query_run_stats` chỉ nhận filter/limit, không nhận SQL. Training ghi candidate vào run directory. Evaluation chỉ trả recommendation; không code path nào promote hoặc overwrite production.
 
@@ -173,6 +180,19 @@ Cloud mode cần credentials test và project ID thật. Drive có pagination, r
 ## Watchers
 
 `LocalWatcher` và `DriveWatcher` có `start/stop`, chống re-entry, workspace isolation và manifest unique key. Local watcher đợi file ổn định rồi dedup SHA-256; Drive dedup `fileId + checksum`. Khi `automation.enabled=false`, watcher không nhận batch mới và không hủy run đang chạy. Watcher chỉ sống khi plugin host còn chạy.
+
+## Tối ưu Token & Ngân sách (Token Management)
+
+Core tích hợp sẵn `tokenManagement` (`src/token-management/`) theo kiến trúc hiện có: định tuyến deterministic (`TO-01`), nạp context/skill có chọn lọc (`TO-02`), lọc tool theo stage (`TO-03`), nén output cho LLM kèm `read_tool_artifact` phân trang (`TO-04`), handoff có cấu trúc (`TO-05`), local quality gate + resize ảnh inference cho Gemini (`TO-06`), nén session (`TO-07`), ghi nhận usage & dự trữ budget nguyên tử trên SQLite (`TO-08`/`TO-09`), cache Vision theo version (`TO-10`) và model routing kiểm tra capability (`TO-11`).
+
+Cấu hình tùy chọn qua block `token_management` trong `config.yaml` của từng workspace (mặc định `mode: observe`, `vision.local_quality_gate: shadow`). Chạy benchmark mô phỏng tái lập:
+
+```powershell
+npm.cmd run build
+node scripts/benchmark-tokens.mjs
+```
+
+Xem chi tiết tại `docs/token-optimization/audit.md`, `implementation.md`, `benchmark.md` và `checklist.md`.
 
 ## Tích hợp DeepSeek Harness
 

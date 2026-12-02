@@ -20,7 +20,7 @@ Prepare a traceable, immutable dataset candidate for training. The agent may pla
 
 ## Allowed tools
 
-`scan_images`, `drive_list`, `drive_download`, `drive_upload`, `process_images`, `vision_triage`, `roboflow_upload`, `verify_batch`, `generate_version`, `export_yolo`, `audit_dataset`, `hello_world`.
+`scan_images`, `drive_list`, `drive_download`, `drive_upload`, `process_images`, `vision_triage`, `roboflow_upload`, `verify_batch`, `generate_version`, `export_yolo`, `audit_dataset`, `read_tool_artifact`, `hello_world`.
 
 ## Rules
 

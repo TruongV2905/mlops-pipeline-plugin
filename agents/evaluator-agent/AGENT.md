@@ -15,7 +15,7 @@ Evaluate baseline and candidate on the same fixed golden set, compare metrics un
 
 ## Allowed tools
 
-`eval_golden_set`, `compare_models`, `query_run_stats`, `generate_report`, `hello_world`.
+`eval_golden_set`, `compare_models`, `query_run_stats`, `read_tool_artifact`, `generate_report`, `hello_world`.
 
 ## Rules
 

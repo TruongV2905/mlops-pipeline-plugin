@@ -1,3 +1,5 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { SCHEMA_VERSION, type JsonObject, type ToolDefinition, type ToolExecutionResult, type ToolInvocation } from './contracts.js'
 import { ApprovalGate, hashApprovalConfig } from '../guardrails/approval_gate.js'
@@ -5,11 +7,14 @@ import { filterNonEmptyEnv, loadEnvFile, resolveEnvPaths } from './env-file.js'
 import { GuardrailError, PluginError } from './errors.js'
 import { validateSchema } from './schema-validator.js'
 import { PythonRunner, type PythonToolRequest } from './python-runner.js'
-import { WorkspaceRegistry } from './workspace.js'
+import { resolveTokenManagementConfig, WorkspaceRegistry } from './workspace.js'
 import { EventBus } from './events.js'
 import { StateStore } from './state-store.js'
 import { TOOL_DEFINITIONS } from './tool-catalog.js'
-import { redactText } from './redaction.js'
+import { redact, redactText } from './redaction.js'
+import { estimateImageTokens, estimateJsonTokens, paginateArtifactPayload, type TokenManagementServices } from './token-management/index.js'
+
+const VISION_PROMPT_VERSION = 'vision-triage-v2'
 
 export class ToolRegistry {
   private readonly definitions = new Map<string, ToolDefinition>()
@@ -21,6 +26,7 @@ export class ToolRegistry {
     private readonly events: EventBus,
     private readonly store: StateStore,
     definitions: readonly ToolDefinition[] = TOOL_DEFINITIONS,
+    private readonly tokenManagement?: TokenManagementServices,
   ) {
     for (const definition of definitions) {
       if (this.definitions.has(definition.name)) throw new PluginError('DUPLICATE_TOOL', `Duplicate tool ${definition.name}`)
@@ -64,6 +70,95 @@ export class ToolRegistry {
       hooks.onAuthorized?.()
 
       if (definition.script === '@core') return this.executeCore(definition, invocation, identity)
+      const envPath = await this.workspaces.guard(invocation.workspaceId, '.env', 'read')
+      const workspaceEnv = resolveEnvPaths(filterNonEmptyEnv(await loadEnvFile(envPath.absolutePath)), workspace.root)
+      const executableOverride = workspaceEnv.PYTHON_EXECUTABLE
+      const tmConfig = resolveTokenManagementConfig(workspace.config)
+
+      let visionReservationId: string | undefined
+      let visionCacheKeyInput: {
+        workspaceId: string
+        imageSha256: string
+        model: string
+        promptVersion: string
+        policyHash: string
+        preprocessingVersion: string
+      } | undefined
+      let visionModel = workspaceEnv.GEMINI_MODEL || process.env.GEMINI_MODEL || tmConfig.routing.lightweightModel || tmConfig.routing.primaryModel || 'unconfigured'
+
+      if (definition.name === 'vision_triage' && this.tokenManagement) {
+        const provider = String(input.provider ?? 'manual')
+        if (provider === 'gemini' || provider === 'auto') {
+          const started = Date.now()
+          const imageSha256 = await sha256FileIfPresent(String(input.imagePath))
+          const policyHash = createHash('sha256').update(JSON.stringify({
+            domain: workspace.config.domain,
+            classes: workspace.config.classes,
+            vision: tmConfig.vision,
+          })).digest('hex')
+          const preprocessingVersion = `dim=${tmConfig.vision.maxInferenceDim}:q=${tmConfig.vision.inferenceJpegQuality}:gate=${tmConfig.vision.localQualityGate}`
+
+          if (imageSha256) {
+            visionCacheKeyInput = {
+              workspaceId: workspace.id,
+              imageSha256,
+              model: visionModel,
+              promptVersion: VISION_PROMPT_VERSION,
+              policyHash,
+              preprocessingVersion,
+            }
+            if (tmConfig.vision.cacheEnabled) {
+              const hit = this.tokenManagement.cache.lookup(visionCacheKeyInput, identity)
+              if (hit) {
+                this.events.emit('LLM_SKIPPED', identity, {
+                  tool: definition.name,
+                  reason: 'Exact version-aware vision cache hit',
+                  imageSha256,
+                })
+                const cachedData: JsonObject = {
+                  tool: definition.name,
+                  decision: hit.decision,
+                  reason: hit.reason,
+                  confidence: hit.confidence,
+                  source: hit.source,
+                  ...(hit.model ? { model: hit.model } : {}),
+                  cacheHit: true,
+                  durationMs: Date.now() - started,
+                }
+                const terminal = this.events.emit('TOOL_RESULT', identity, cachedData)
+                return { terminal, events: [terminal], stderr: '', durationMs: Date.now() - started, exitCode: 0 }
+              }
+            }
+          }
+
+          const estimatedInputTokens = estimateJsonTokens(input.context) + estimateImageTokens(undefined, undefined, tmConfig.vision.maxInferenceDim) + 120
+          const budget = this.tokenManagement.budget.reserve({
+            workspaceId: workspace.id,
+            runId: invocation.runId,
+            traceId: invocation.traceId,
+            agentRole: invocation.agent,
+            estimatedInputTokens,
+            estimatedOutputTokens: tmConfig.execution.maxOutputTokensPerCall,
+          }, tmConfig)
+          if (budget.decision === 'PAUSE') {
+            throw new PluginError('TOKEN_BUDGET_PAUSED', budget.reason)
+          }
+          visionReservationId = budget.reservationId
+          input.visionPolicy = {
+            localQualityGate: tmConfig.vision.localQualityGate,
+            maxInferenceDim: tmConfig.vision.maxInferenceDim,
+            inferenceJpegQuality: tmConfig.vision.inferenceJpegQuality,
+            blurRejectThreshold: tmConfig.vision.blurRejectThreshold,
+            blurUncertainThreshold: tmConfig.vision.blurUncertainThreshold,
+            nearDuplicateHammingThreshold: tmConfig.vision.nearDuplicateHammingThreshold,
+            uncertainAction: tmConfig.vision.uncertainAction,
+            maxOutputTokens: tmConfig.execution.maxOutputTokensPerCall,
+            promptVersion: VISION_PROMPT_VERSION,
+            preprocessingVersion,
+          }
+        }
+      }
+
       const request: PythonToolRequest = {
         schemaVersion: SCHEMA_VERSION,
         type: 'TOOL_REQUEST',
@@ -77,23 +172,30 @@ export class ToolRegistry {
           ...input,
         },
       }
-      const envPath = await this.workspaces.guard(invocation.workspaceId, '.env', 'read')
-      const workspaceEnv = resolveEnvPaths(filterNonEmptyEnv(await loadEnvFile(envPath.absolutePath)), workspace.root)
-      const executableOverride = workspaceEnv.PYTHON_EXECUTABLE
       const streamedEvents: ToolExecutionResult['events'] = []
-      const result = await this.runner.run(
-        definition.script,
-        request,
-        definition.timeoutMs,
-        invocation.signal,
-        (event) => {
-          if (event.type !== 'TOOL_RESULT' && event.type !== 'TOOL_ERROR') streamedEvents.push(this.events.ingest(event))
-        },
-        {
-          environment: workspaceEnv,
-          ...(executableOverride ? { executable: executableOverride } : {}),
-        },
-      )
+      let result: ToolExecutionResult
+      try {
+        result = await this.runner.run(
+          definition.script,
+          request,
+          definition.timeoutMs,
+          invocation.signal,
+          (event) => {
+            if (event.type !== 'TOOL_RESULT' && event.type !== 'TOOL_ERROR') streamedEvents.push(this.events.ingest(event))
+          },
+          {
+            environment: workspaceEnv,
+            ...(executableOverride ? { executable: executableOverride } : {}),
+          },
+        )
+      } catch (error) {
+        this.tokenManagement?.budget.release(visionReservationId)
+        throw error
+      }
+
+      if (definition.name === 'vision_triage' && this.tokenManagement) {
+        this.reconcileVisionResult(invocation, result, visionReservationId, visionModel, visionCacheKeyInput, tmConfig.vision.cacheEnabled, tmConfig.vision.cacheTtlSeconds)
+      }
       this.persistToolOutcome(definition, invocation, result)
       const terminal = this.events.ingest(result.terminal)
       return { ...result, events: [...streamedEvents, terminal], terminal }
@@ -168,6 +270,9 @@ export class ToolRegistry {
     if (definition.name === 'eval_golden_set' && typeof terminal.data.modelRole === 'string' && typeof terminal.data.goldenChecksum === 'string' && isJsonObject(terminal.data.metrics)) {
       this.store.saveEvaluation(invocation.workspaceId, invocation.runId, terminal.data.modelRole, terminal.data.goldenChecksum, terminal.data.metrics)
     }
+    const artifactRef = `art_${randomUUID()}`
+    this.store.saveToolArtifact(artifactRef, invocation.workspaceId, invocation.runId, definition.name, redact(terminal.data) as JsonObject)
+    terminal.data.artifactRef = artifactRef
     const run = this.store.getRun(invocation.workspaceId, invocation.runId)
     if (!run) return
     const artifactFields = ['processedPath', 'exportPath', 'dataYaml', 'candidatePath', 'jsonPath', 'markdownPath'] as const
@@ -200,18 +305,124 @@ export class ToolRegistry {
     invocation: ToolInvocation,
     identity: { workspaceId: string; runId: string; traceId: string },
   ): ToolExecutionResult {
-    if (definition.action !== 'query_run_stats') throw new PluginError('UNKNOWN_CORE_ACTION', definition.action)
     const started = Date.now()
-    const limit = typeof invocation.input.limit === 'number' ? invocation.input.limit : 100
-    const includeEvents = invocation.input.includeEvents === true
-    const data: JsonObject = {
-      tool: definition.name,
-      source: 'sqlite-readonly',
-      runs: this.store.listRuns(invocation.workspaceId, limit) as unknown as JsonObject['runs'],
-      ...(includeEvents ? { events: this.store.listEvents(invocation.workspaceId, invocation.runId) as unknown as JsonObject['events'] } : {}),
+    if (definition.action === 'query_run_stats') {
+      const limit = typeof invocation.input.limit === 'number' ? invocation.input.limit : 100
+      const includeEvents = invocation.input.includeEvents === true
+      const data: JsonObject = {
+        tool: definition.name,
+        source: 'sqlite-readonly',
+        runs: this.store.listRuns(invocation.workspaceId, limit) as unknown as JsonObject['runs'],
+        ...(includeEvents ? { events: this.store.listEvents(invocation.workspaceId, invocation.runId) as unknown as JsonObject['events'] } : {}),
+      }
+      const artifactRef = `art_${randomUUID()}`
+      this.store.saveToolArtifact(artifactRef, invocation.workspaceId, invocation.runId, definition.name, redact(data) as JsonObject)
+      const terminal = this.events.emit('TOOL_RESULT', identity, { ...data, artifactRef, durationMs: Date.now() - started })
+      return { terminal, events: [terminal], stderr: '', durationMs: Date.now() - started, exitCode: 0 }
     }
-    const terminal = this.events.emit('TOOL_RESULT', identity, { ...data, durationMs: Date.now() - started })
-    return { terminal, events: [terminal], stderr: '', durationMs: Date.now() - started, exitCode: 0 }
+    if (definition.action === 'read_tool_artifact') {
+      const artifactRef = String(invocation.input.artifactRef)
+      const artifact = this.store.getToolArtifact(invocation.workspaceId, artifactRef)
+      if (!artifact) throw new GuardrailError('ARTIFACT_NOT_FOUND', `Artifact ${artifactRef} was not found in workspace ${invocation.workspaceId}`)
+      const offset = typeof invocation.input.offset === 'number' ? invocation.input.offset : 0
+      const limit = typeof invocation.input.limit === 'number' ? invocation.input.limit : 20
+      const page = paginateArtifactPayload(artifact.payload, offset, limit)
+      const terminal = this.events.emit('TOOL_RESULT', identity, {
+        tool: definition.name,
+        source: 'sqlite-readonly',
+        artifactRef: artifact.artifactRef,
+        originTool: artifact.tool,
+        originRunId: artifact.runId,
+        ...page,
+        durationMs: Date.now() - started,
+      })
+      return { terminal, events: [terminal], stderr: '', durationMs: Date.now() - started, exitCode: 0 }
+    }
+    throw new PluginError('UNKNOWN_CORE_ACTION', definition.action)
+  }
+
+  private reconcileVisionResult(
+    invocation: ToolInvocation,
+    result: ToolExecutionResult,
+    reservationId: string | undefined,
+    fallbackModel: string,
+    cacheKeyInput: {
+      workspaceId: string
+      imageSha256: string
+      model: string
+      promptVersion: string
+      policyHash: string
+      preprocessingVersion: string
+    } | undefined,
+    cacheEnabled: boolean,
+    cacheTtlSeconds: number,
+  ): void {
+    if (!this.tokenManagement) return
+    const data = result.terminal.data
+    const source = typeof data.source === 'string' ? data.source : 'unknown'
+    if (result.terminal.type === 'TOOL_ERROR') {
+      this.tokenManagement.budget.release(reservationId)
+      return
+    }
+    if (source === 'local_rule' || source === 'manual') {
+      this.tokenManagement.budget.release(reservationId)
+      this.events.emit('LLM_SKIPPED', {
+        workspaceId: invocation.workspaceId,
+        runId: invocation.runId,
+        traceId: invocation.traceId,
+      }, {
+        tool: 'vision_triage',
+        reason: `Resolved via ${source} without calling Gemini`,
+      })
+    } else if (source === 'gemini') {
+      const usageObj = isJsonObject(data.usage) ? data.usage : undefined
+      const inputTokens = typeof usageObj?.inputTokens === 'number' ? usageObj.inputTokens : null
+      const outputTokens = typeof usageObj?.outputTokens === 'number' ? usageObj.outputTokens : null
+      const cachedInputTokens = typeof usageObj?.cachedInputTokens === 'number' ? usageObj.cachedInputTokens : null
+      const reasoningTokens = typeof usageObj?.reasoningTokens === 'number' ? usageObj.reasoningTokens : null
+      const totalTokens = typeof usageObj?.totalTokens === 'number'
+        ? usageObj.totalTokens
+        : (inputTokens !== null && outputTokens !== null ? inputTokens + outputTokens : null)
+      const usageSource = totalTokens !== null ? 'provider' : 'unknown'
+      this.tokenManagement.usage.record({
+        requestId: typeof data.requestId === 'string' ? data.requestId : `${invocation.traceId}_${randomUUID()}`,
+        workspaceId: invocation.workspaceId,
+        runId: invocation.runId,
+        traceId: invocation.traceId,
+        agentRole: invocation.agent,
+        provider: 'gemini',
+        model: typeof data.model === 'string' ? data.model : fallbackModel,
+        inputTokens,
+        outputTokens,
+        cachedInputTokens,
+        reasoningTokens,
+        totalTokens,
+        usageSource,
+        durationMs: result.durationMs,
+      })
+      this.tokenManagement.budget.settle(reservationId, totalTokens)
+    } else {
+      this.tokenManagement.budget.release(reservationId)
+    }
+
+    if (cacheEnabled && cacheKeyInput && (source === 'gemini' || source === 'local_rule') && typeof data.decision === 'string') {
+      this.tokenManagement.cache.storeDecision(cacheKeyInput, {
+        decision: data.decision,
+        reason: typeof data.reason === 'string' ? data.reason : '',
+        confidence: typeof data.confidence === 'number' ? data.confidence : null,
+        source,
+        ttlSeconds: cacheTtlSeconds,
+      })
+    }
+  }
+}
+
+async function sha256FileIfPresent(filePath: string): Promise<string | undefined> {
+  try {
+    const content = await readFile(filePath)
+    return createHash('sha256').update(content).digest('hex')
+  } catch {
+    return undefined
   }
 }
 

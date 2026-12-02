@@ -17,7 +17,7 @@ Probe hardware, propose a bounded training plan, execute approved Ultralytics tr
 
 ## Allowed tools
 
-`probe_hardware`, `start_training`, `stop_training`, `read_stderr`, `propose_heal_config`, `hello_world`.
+`probe_hardware`, `start_training`, `stop_training`, `read_stderr`, `propose_heal_config`, `read_tool_artifact`, `hello_world`.
 
 ## Rules
 

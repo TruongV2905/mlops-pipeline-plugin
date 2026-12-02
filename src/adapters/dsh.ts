@@ -1,4 +1,4 @@
-import type { JsonObject, JsonSchema } from '../contracts.js'
+import type { JsonObject, JsonSchema, JsonValue } from '../contracts.js'
 import type { PluginCore, PluginConfig } from '../index.js'
 import { createPluginCore } from '../index.js'
 
@@ -40,7 +40,17 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig): Prom
         parameters,
         output: {
           schema: { type: 'object', additionalProperties: true },
-          render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+          render: (args, value) => {
+            const payload = isJsonObject(value) ? value : { value: (value ?? null) as JsonValue }
+            const artifactRef = typeof payload.artifactRef === 'string' ? payload.artifactRef : undefined
+            const rec = isJsonObject(args) ? args : {}
+            const compact = core.tokenManagement.compactOutput(definition.name, payload, {
+              ...(artifactRef ? { artifactRef } : {}),
+              ...(typeof rec.workspaceId === 'string' ? { workspaceId: rec.workspaceId } : {}),
+              ...(typeof rec.runId === 'string' ? { runId: rec.runId } : {}),
+            })
+            return [{ type: 'text', text: JSON.stringify(compact) }]
+          },
         },
         async execute(args, exec) {
           const { workspaceId, runId, approvalId, ...input } = args
@@ -65,4 +75,8 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig): Prom
     core.close()
   })
   return core
+}
+
+function isJsonObject(value: unknown): value is JsonObject {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
 }

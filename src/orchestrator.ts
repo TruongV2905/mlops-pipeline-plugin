@@ -4,6 +4,7 @@ import { PluginError } from './errors.js'
 import { EventBus } from './events.js'
 import { ToolRegistry } from './registry.js'
 import { StateStore } from './state-store.js'
+import { buildStructuredHandoff, evaluateStageRouting, type RoutingContext, type RoutingDecision, type StructuredHandoff } from './token-management/index.js'
 import { WorkspaceRegistry } from './workspace.js'
 
 const TRANSITIONS: Readonly<Record<RunStage, readonly RunStage[]>> = {
@@ -85,9 +86,32 @@ export class Orchestrator {
     }
   }
 
-  async handoff(workspaceId: string, runId: string, from: AgentId, to: AgentId, reason: string): Promise<void> {
+  async handoff(
+    workspaceId: string,
+    runId: string,
+    from: AgentId,
+    to: AgentId,
+    reason: string,
+    nextAction = 'CONTINUE_PIPELINE',
+  ): Promise<StructuredHandoff> {
     const run = this.requireRun(workspaceId, runId)
-    this.events.emit('HANDOFF', run, { from, to, reason })
+    const structured = await buildStructuredHandoff(this.store, this.workspaces, run, from, to, nextAction, reason)
+    this.events.emit('HANDOFF', run, structured as unknown as JsonObject)
+    return structured
+  }
+
+  evaluateRouting(workspaceId: string, runId: string, context: RoutingContext = {}, recordSkipped = true): RoutingDecision {
+    const run = this.requireRun(workspaceId, runId)
+    const decision = evaluateStageRouting(run, context)
+    if (!decision.requiresLLM && recordSkipped) {
+      this.events.emit('LLM_SKIPPED', run, {
+        stage: decision.stage,
+        nextStage: decision.nextStage,
+        action: decision.action,
+        reason: decision.reason,
+      })
+    }
+    return decision
   }
 
   async callTool(workspaceId: string, runId: string, agent: AgentId, tool: string, input: JsonObject, approvalId?: string, signal?: AbortSignal) {

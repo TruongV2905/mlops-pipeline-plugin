@@ -112,7 +112,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     inputSchema: object(
       {
         imagePath: string(),
-        provider: { type: "string", enum: ["gemini", "local_rule", "manual"] },
+        provider: { type: "string", enum: ["auto", "gemini", "local_rule", "manual"] },
         context: freeObject,
       },
       ["imagePath", "provider", "context"],
@@ -296,6 +296,24 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     action: "query_run_stats",
     inputSchema: object({ limit: integer(1, 500), includeEvents: boolean }, []),
     allowedAgents: ["evaluator-agent"],
+    approvalPolicy: "never",
+    timeoutMs: 10_000,
+  },
+  {
+    name: "read_tool_artifact",
+    description:
+      "Read a paginated slice of a workspace-scoped persisted tool artifact by artifactRef.",
+    script: "@core",
+    action: "read_tool_artifact",
+    inputSchema: object(
+      {
+        artifactRef: string("Artifact reference returned by a prior tool result"),
+        offset: integer(0),
+        limit: integer(1, 50),
+      },
+      ["artifactRef"],
+    ),
+    allowedAgents: ["data-agent", "trainer-agent", "evaluator-agent"],
     approvalPolicy: "never",
     timeoutMs: 10_000,
   },

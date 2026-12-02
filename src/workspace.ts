@@ -1,7 +1,7 @@
 import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { parse, stringify } from 'yaml'
-import type { WorkspaceConfig, WorkspaceMode } from './contracts.js'
+import type { AgentId, TokenManagementConfig, WorkspaceConfig, WorkspaceMode } from './contracts.js'
 import { ValidationError } from './errors.js'
 import { guardWorkspacePath, type GuardedPath } from '../guardrails/workspace_guard.js'
 import type { MutationOperation } from '../guardrails/protected_paths.js'
@@ -24,6 +24,32 @@ export interface ResolvedWorkspace {
   root: string
   config: WorkspaceConfig
   agentsFile: string
+}
+
+export const DEFAULT_TOKEN_MANAGEMENT_CONFIG: TokenManagementConfig = {
+  enabled: true,
+  mode: 'observe',
+  run: { softLimit: 20_000, hardLimit: 30_000 },
+  agents: { orchestrator: 3_000, 'data-agent': 12_000, 'trainer-agent': 5_000, 'evaluator-agent': 10_000 },
+  execution: { maxLlmCalls: 10, maxAgentIterations: 5, maxOutputTokensPerCall: 1_500 },
+  context: { maxContextTokens: 12_000, compactAtTokens: 8_000, preserveRecentMessages: 6, summaryMaxTokens: 1_000 },
+  vision: {
+    localQualityGate: 'shadow',
+    cacheEnabled: true,
+    uncertainAction: 'vision_or_manual_review',
+    maxInferenceDim: 1_024,
+    inferenceJpegQuality: 85,
+    blurRejectThreshold: 20,
+    blurUncertainThreshold: 45,
+    nearDuplicateHammingThreshold: 6,
+    cacheTtlSeconds: 7 * 24 * 3_600,
+  },
+  overflow: { pauseOnHardLimit: true, requireApprovalForIncrease: true },
+  routing: { enabled: false, providerPromptCaching: false },
+}
+
+export function resolveTokenManagementConfig(config?: WorkspaceConfig): TokenManagementConfig {
+  return structuredClone(config?.tokenManagement ?? DEFAULT_TOKEN_MANAGEMENT_CONFIG)
 }
 
 export interface InitWorkspaceOptions {
@@ -314,7 +340,126 @@ function validateWorkspaceConfig(value: unknown, expectedId: string): WorkspaceC
   if (config.mode === 'cloud' && (!config.drive?.folderId || !config.roboflow?.workspaceId || !config.roboflow?.projectId)) {
     throw new ValidationError('Cloud workspace requires drive.folderId and roboflow workspaceId/projectId')
   }
+  const rawTokenMgmt = value.token_management ?? value.tokenManagement
+  if (rawTokenMgmt !== undefined) {
+    config.tokenManagement = parseTokenManagementConfig(rawTokenMgmt)
+  }
   return config
+}
+
+function parseTokenManagementConfig(raw: unknown): TokenManagementConfig {
+  if (!isRecord(raw)) throw new ValidationError('config.token_management must be an object')
+  const defaults = structuredClone(DEFAULT_TOKEN_MANAGEMENT_CONFIG)
+  const enabled = raw.enabled === undefined ? defaults.enabled : booleanAt(raw, 'enabled')
+  const modeRaw = raw.mode === undefined ? defaults.mode : raw.mode
+  if (modeRaw !== 'observe' && modeRaw !== 'enforce') {
+    throw new ValidationError('config.token_management.mode must be observe or enforce')
+  }
+
+  const runObj = raw.run === undefined ? {} : objectAt(raw, 'run')
+  const softLimit = readOptionalInt(runObj, ['soft_limit', 'softLimit'], 1, defaults.run.softLimit)
+  const hardLimit = readOptionalInt(runObj, ['hard_limit', 'hardLimit'], 1, defaults.run.hardLimit)
+  if (softLimit > hardLimit) {
+    throw new ValidationError('config.token_management.run.soft_limit must be <= hard_limit')
+  }
+
+  const agentsObj = raw.agents === undefined ? {} : objectAt(raw, 'agents')
+  const agents: Partial<Record<AgentId | 'orchestrator', number>> = { ...defaults.agents }
+  for (const role of ['orchestrator', 'data-agent', 'trainer-agent', 'evaluator-agent'] as const) {
+    if (agentsObj[role] !== undefined) agents[role] = integerAt(agentsObj, role, 1)
+  }
+
+  const execObj = raw.execution === undefined ? {} : objectAt(raw, 'execution')
+  const maxLlmCalls = readOptionalInt(execObj, ['max_llm_calls', 'maxLlmCalls'], 1, defaults.execution.maxLlmCalls)
+  const maxAgentIterations = readOptionalInt(execObj, ['max_agent_iterations', 'maxAgentIterations'], 1, defaults.execution.maxAgentIterations)
+  const maxOutputTokensPerCall = readOptionalInt(execObj, ['max_output_tokens_per_call', 'maxOutputTokensPerCall'], 1, defaults.execution.maxOutputTokensPerCall)
+
+  const ctxObj = raw.context === undefined ? {} : objectAt(raw, 'context')
+  const maxContextTokens = readOptionalInt(ctxObj, ['max_context_tokens', 'maxContextTokens'], 128, defaults.context.maxContextTokens)
+  const compactAtTokens = readOptionalInt(ctxObj, ['compact_at_tokens', 'compactAtTokens'], 64, defaults.context.compactAtTokens)
+  if (compactAtTokens >= maxContextTokens) {
+    throw new ValidationError('config.token_management.context.compact_at_tokens must be < max_context_tokens')
+  }
+  const preserveRecentMessages = readOptionalInt(ctxObj, ['preserve_recent_messages', 'preserveRecentMessages'], 1, defaults.context.preserveRecentMessages)
+  const summaryMaxTokens = readOptionalInt(ctxObj, ['summary_max_tokens', 'summaryMaxTokens'], 64, defaults.context.summaryMaxTokens)
+
+  const visionObj = raw.vision === undefined ? {} : objectAt(raw, 'vision')
+  const gateRaw = visionObj.local_quality_gate ?? visionObj.localQualityGate ?? defaults.vision.localQualityGate
+  if (gateRaw !== 'shadow' && gateRaw !== 'enabled' && gateRaw !== 'disabled') {
+    throw new ValidationError('config.token_management.vision.local_quality_gate must be shadow, enabled, or disabled')
+  }
+  const cacheEnabled = readOptionalBool(visionObj, ['cache_enabled', 'cacheEnabled'], defaults.vision.cacheEnabled)
+  const uncertainRaw = visionObj.uncertain_action ?? visionObj.uncertainAction ?? defaults.vision.uncertainAction
+  if (uncertainRaw !== 'vision_or_manual_review' && uncertainRaw !== 'manual_review') {
+    throw new ValidationError('config.token_management.vision.uncertain_action must be vision_or_manual_review or manual_review')
+  }
+  const maxInferenceDim = readOptionalInt(visionObj, ['max_inference_dim', 'maxInferenceDim'], 128, defaults.vision.maxInferenceDim)
+  const inferenceJpegQuality = readOptionalInt(visionObj, ['inference_jpeg_quality', 'inferenceJpegQuality'], 30, defaults.vision.inferenceJpegQuality, 100)
+  const blurRejectThreshold = readOptionalNumber(visionObj, ['blur_reject_threshold', 'blurRejectThreshold'], 0, defaults.vision.blurRejectThreshold)
+  const blurUncertainThreshold = readOptionalNumber(visionObj, ['blur_uncertain_threshold', 'blurUncertainThreshold'], 0, defaults.vision.blurUncertainThreshold)
+  if (blurRejectThreshold > blurUncertainThreshold) {
+    throw new ValidationError('config.token_management.vision.blur_reject_threshold must be <= blur_uncertain_threshold')
+  }
+  const nearDuplicateHammingThreshold = readOptionalInt(visionObj, ['near_duplicate_hamming_threshold', 'nearDuplicateHammingThreshold'], 0, defaults.vision.nearDuplicateHammingThreshold, 64)
+  const cacheTtlSeconds = readOptionalInt(visionObj, ['cache_ttl_seconds', 'cacheTtlSeconds'], 1, defaults.vision.cacheTtlSeconds)
+
+  const overflowObj = raw.overflow === undefined ? {} : objectAt(raw, 'overflow')
+  const pauseOnHardLimit = readOptionalBool(overflowObj, ['pause_on_hard_limit', 'pauseOnHardLimit'], defaults.overflow.pauseOnHardLimit)
+  const requireApprovalForIncrease = readOptionalBool(overflowObj, ['require_approval_for_increase', 'requireApprovalForIncrease'], defaults.overflow.requireApprovalForIncrease)
+
+  const routingObj = raw.routing === undefined ? {} : objectAt(raw, 'routing')
+  const routingEnabled = readOptionalBool(routingObj, ['enabled'], defaults.routing.enabled)
+  const lightweightModel = optionalString(routingObj.lightweight_model ?? routingObj.lightweightModel)
+  const primaryModel = optionalString(routingObj.primary_model ?? routingObj.primaryModel)
+  const providerPromptCaching = readOptionalBool(routingObj, ['provider_prompt_caching', 'providerPromptCaching'], defaults.routing.providerPromptCaching)
+
+  return {
+    enabled,
+    mode: modeRaw,
+    run: { softLimit, hardLimit },
+    agents,
+    execution: { maxLlmCalls, maxAgentIterations, maxOutputTokensPerCall },
+    context: { maxContextTokens, compactAtTokens, preserveRecentMessages, summaryMaxTokens },
+    vision: {
+      localQualityGate: gateRaw,
+      cacheEnabled,
+      uncertainAction: uncertainRaw,
+      maxInferenceDim,
+      inferenceJpegQuality,
+      blurRejectThreshold,
+      blurUncertainThreshold,
+      nearDuplicateHammingThreshold,
+      cacheTtlSeconds,
+    },
+    overflow: { pauseOnHardLimit, requireApprovalForIncrease },
+    routing: {
+      enabled: routingEnabled,
+      ...(lightweightModel ? { lightweightModel } : {}),
+      ...(primaryModel ? { primaryModel } : {}),
+      providerPromptCaching,
+    },
+  }
+}
+
+function readOptionalInt(obj: Record<string, unknown>, keys: string[], min: number, fallback: number, max = Number.MAX_SAFE_INTEGER): number {
+  for (const key of keys) {
+    if (obj[key] !== undefined) return integerAt(obj, key, min, max)
+  }
+  return fallback
+}
+
+function readOptionalNumber(obj: Record<string, unknown>, keys: string[], min: number, fallback: number, max = Number.POSITIVE_INFINITY): number {
+  for (const key of keys) {
+    if (obj[key] !== undefined) return numberAt(obj, key, min, max)
+  }
+  return fallback
+}
+
+function readOptionalBool(obj: Record<string, unknown>, keys: string[], fallback: boolean): boolean {
+  for (const key of keys) {
+    if (obj[key] !== undefined) return booleanAt(obj, key)
+  }
+  return fallback
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
