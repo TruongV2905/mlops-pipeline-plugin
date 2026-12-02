@@ -59,6 +59,7 @@ GEMINI_MODEL=
 ROBOFLOW_API_KEY=
 GOOGLE_APPLICATION_CREDENTIALS=
 POLL_INTERVAL_SECONDS=30
+MLOPS_RUNTIME_AGENT_ROLE=data-agent
 ```
 
 Mỗi thư mục con của `WORKSPACE_ROOT` phải có `AGENTS.md`, `config.yaml` và cấu trúc:
@@ -162,6 +163,31 @@ Cloud mode cần credentials test và project ID thật. Drive có pagination, r
 `LocalWatcher` và `DriveWatcher` có `start/stop`, chống re-entry, workspace isolation và manifest unique key. Local watcher đợi file ổn định rồi dedup SHA-256; Drive dedup `fileId + checksum`. Khi `automation.enabled=false`, watcher không nhận batch mới và không hủy run đang chạy. Watcher chỉ sống khi plugin host còn chạy.
 
 ## Tích hợp DeepSeek Harness
+
+Repository là một DSH Bundle: `package.json` khai báo `dsh.bundle` và `cordis.patch.yml` mount plugin bằng package name. Bundle lấy `WORKSPACE_ROOT`, `MLOPS_STATE_PATH`, `PYTHON_EXECUTABLE` và `MLOPS_RUNTIME_AGENT_ROLE` từ environment lúc profile khởi động; không hardcode cấu hình máy đích.
+
+Trên máy đã cài DSH, nên pin đúng commit thay vì cài trực tiếp nhánh đang thay đổi:
+
+```powershell
+dsh plugin --profile web add github:TruongV2905/mlops-pipeline-plugin#<commit-sha>
+dsh --profile web --dump-config
+dsh --profile web
+```
+
+Git install nhận source nên chạy script `prepare` để build TypeScript. Với pnpm 10 trở lên, lần cài đầu có thể bị chặn và in hướng dẫn `allowBuilds`; chỉ cho phép build sau khi đã kiểm tra source, rồi chạy lại lệnh add. Sau khi add/update/remove bundle, restart profile.
+
+DSH đọc environment kế thừa và có thể đọc `.env` ở thư mục gọi lệnh hoặc `$DSH_HOME/.env`. Tối thiểu cần:
+
+```dotenv
+WORKSPACE_ROOT=D:/mlops-workspaces
+MLOPS_STATE_PATH=D:/mlops-workspaces/.mlops/state.sqlite
+PYTHON_EXECUTABLE=D:/path/to/mlops-pipeline-plugin/.venv/Scripts/python.exe
+MLOPS_RUNTIME_AGENT_ROLE=data-agent
+```
+
+Mỗi bundle instance hiện mount một trusted runtime role. Giá trị hợp lệ là `data-agent`, `trainer-agent` hoặc `evaluator-agent`; model không thể tự chọn role qua tool arguments.
+
+### Nạp source cục bộ bằng patch
 
 Đã đối chiếu tài liệu chính thức: plugin là Cordis module export `apply`, dependency service khai báo qua `inject`, tool đăng ký bằng `ctx.tools.register`, config validate bằng Schemastery. Build rồi sửa placeholder trong `examples/dsh/cordis.yml.example`:
 

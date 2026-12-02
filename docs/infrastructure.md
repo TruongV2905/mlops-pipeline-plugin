@@ -153,6 +153,7 @@ File `.env.example` là danh sách tham khảo:
 PYTHON_EXECUTABLE=py
 WORKSPACE_ROOT=./workspaces
 MLOPS_STATE_PATH=./workspaces/.mlops/state.sqlite
+MLOPS_RUNTIME_AGENT_ROLE=data-agent
 GEMINI_API_KEY=
 GEMINI_MODEL=
 ROBOFLOW_API_KEY=

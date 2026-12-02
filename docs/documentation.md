@@ -145,6 +145,9 @@ Thiết lập trong PowerShell hiện tại:
 
 ```powershell
 $env:PYTHON_EXECUTABLE = (Resolve-Path .\.venv\Scripts\python.exe).Path
+$env:WORKSPACE_ROOT = 'C:\mlops-workspaces'
+$env:MLOPS_STATE_PATH = 'C:\mlops-workspaces\.mlops\state.sqlite'
+$env:MLOPS_RUNTIME_AGENT_ROLE = 'data-agent'
 $env:GEMINI_API_KEY = '<secret-from-secure-store>'
 $env:GEMINI_MODEL = '<configured-model-name>'
 $env:ROBOFLOW_API_KEY = '<secret-from-secure-store>'
@@ -433,7 +436,19 @@ Agent contract mô tả role, input/output, tool được phép, điều kiện 
 
 ## 13. Tích hợp DeepSeek Harness
 
-Plugin export Cordis module từ `dist/src/index.js`. Cấu hình yêu cầu:
+Plugin export Cordis module từ `dist/src/index.js`. Repository đồng thời khai báo DSH Bundle trong `package.json`; `cordis.patch.yml` mount package và đọc cấu hình từ environment.
+
+Cài trực tiếp từ GitHub bằng commit đã pin:
+
+```powershell
+dsh plugin --profile web add github:TruongV2905/mlops-pipeline-plugin#<commit-sha>
+dsh --profile web --dump-config
+dsh --profile web
+```
+
+Nếu pnpm chặn script `prepare` của Git dependency, đọc package key mà DSH/pnpm in ra, chỉ thêm package đó vào `allowBuilds` sau khi kiểm tra source, rồi chạy lại lệnh cài. Restart profile sau khi thay đổi bundle.
+
+Để nạp build local bằng patch thay vì cài bundle, dùng cấu hình:
 
 ```yaml
 - name: 'C:/absolute/path/to/plugin/dist/src/index.js'

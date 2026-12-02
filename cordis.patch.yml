@@ -1,0 +1,11 @@
+# DSH bundle layer. DSH evaluates these expressions when the profile boots.
+# Configure values through the inherited environment, the invoking directory's
+# .env, or $DSH_HOME/.env before starting the profile.
+- insert:
+    - id: mlops-pipeline
+      name: mlops-pipeline-plugin
+      config:
+        workspaceRoot: !!js process.env.WORKSPACE_ROOT
+        statePath: !!js process.env.MLOPS_STATE_PATH
+        pythonExecutable: !!js process.env.PYTHON_EXECUTABLE
+        runtimeAgentRole: !!js process.env.MLOPS_RUNTIME_AGENT_ROLE

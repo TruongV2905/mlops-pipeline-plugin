@@ -8,7 +8,9 @@
   "types": "dist/src/index.d.ts",
   "files": [
     "dist",
+    "cordis.patch.yml",
     "agents",
+    "docs",
     "skills",
     "tools",
     "watchers",
@@ -22,6 +24,7 @@
   "scripts": {
     "clean": "node scripts/clean.mjs",
     "build": "tsc -p tsconfig.json",
+    "prepare": "npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node scripts/run-tests.mjs all",
     "test:unit": "npm run build && node scripts/run-tests.mjs unit",
@@ -31,6 +34,11 @@
   },
   "engines": {
     "node": ">=22.5"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "3.19.0",
