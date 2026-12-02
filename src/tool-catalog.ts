@@ -119,7 +119,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: "bootstrap_python_env",
     description:
-      "Create workspace .venv and install Python dependencies with bounded timeout (use profile='core' for fast setup without PyTorch/Ultralytics, or 'full' for training).",
+      "Reuse an already-ready Python environment (workspace .venv, plugin .venv, or configured py) or create workspace .venv and install Python dependencies with bounded timeout (use profile='core' for fast setup without PyTorch/Ultralytics, or 'full' for training).",
     script: "@core",
     action: "bootstrap_python_env",
     scope: "bootstrap",
@@ -128,6 +128,8 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         confirm: boolean,
         profile: { type: "string", enum: ["core", "full"] },
         timeoutSeconds: integer(30, 1800),
+        reuseExisting: boolean,
+        force: boolean,
       },
       ["confirm"],
     ),

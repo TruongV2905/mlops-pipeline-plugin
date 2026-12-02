@@ -9,9 +9,17 @@ if (-not (Get-Command py -ErrorAction SilentlyContinue)) {
 
 npm.cmd install --no-audit --no-fund
 py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 'Python 3.11+ is required')"
-py -3 -m venv .venv
-& .\.venv\Scripts\python.exe -m pip install --upgrade pip
-& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+if (Get-Command uv -ErrorAction SilentlyContinue) {
+  if (-not (Test-Path .\.venv\Scripts\python.exe)) {
+    uv venv .venv --python 3.11
+  }
+  uv pip install --python .\.venv\Scripts\python.exe -r requirements.txt
+} else {
+  if (-not (Test-Path .\.venv\Scripts\python.exe)) {
+    py -3 -m venv .venv
+  }
+  & .\.venv\Scripts\python.exe -m pip install --prefer-binary --disable-pip-version-check -r requirements.txt
+}
 npm.cmd run build
 
 Write-Host 'Setup complete.'

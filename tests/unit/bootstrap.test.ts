@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { mountDshTools, type DshContext } from '../../src/adapters/dsh.js'
-import { Config, resolvePythonExecutableInfo, runBoundedCommand } from '../../src/index.js'
+import { bootstrapPythonVirtualEnv, Config, hasRequiredProfileModules, resolvePythonExecutableInfo, runBoundedCommand } from '../../src/index.js'
 import { GuardrailError, ValidationError } from '../../src/errors.js'
 
 interface RegisteredTool {
@@ -168,4 +169,58 @@ test('runBoundedCommand terminates hanging subprocesses on timeout and AbortSign
   setTimeout(() => controller.abort(), 80)
   const cancelled = await runBoundedCommand(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], 10_000, controller.signal)
   assert.equal(cancelled.cancelled, true)
+})
+
+test('hasRequiredProfileModules distinguishes core vs full requirements', () => {
+  const coreOnly = {
+    supportedPython: true,
+    modules: {
+      PIL: true,
+      pillow_heif: true,
+      'google.genai': true,
+      googleapiclient: true,
+      'google.auth': true,
+      roboflow: true,
+      psutil: true,
+      yaml: true,
+      ultralytics: false,
+    },
+  }
+  assert.equal(hasRequiredProfileModules(coreOnly, 'core'), true)
+  assert.equal(hasRequiredProfileModules(coreOnly, 'full'), false)
+  assert.equal(hasRequiredProfileModules({ ...coreOnly, modules: { ...coreOnly.modules, ultralytics: true } }, 'full'), true)
+  assert.equal(hasRequiredProfileModules({ ...coreOnly, supportedPython: false }, 'core'), false)
+  assert.equal(hasRequiredProfileModules(undefined, 'core'), false)
+})
+
+test('bootstrapPythonVirtualEnv reuses an already-ready Python environment without recreating .venv', async () => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'mlops-py-reuse-'))
+  const pluginRoot = path.join(temp, 'plugin')
+  const workspaceRoot = path.join(temp, 'ws')
+  await mkdir(path.join(pluginRoot, 'scripts'), { recursive: true })
+  await mkdir(workspaceRoot, { recursive: true })
+  await writeFile(
+    path.join(pluginRoot, 'scripts', 'health_check.py'),
+    `console.log(JSON.stringify({ supportedPython: true, modules: { PIL: true, pillow_heif: true, "google.genai": true, googleapiclient: true, "google.auth": true, roboflow: true, ultralytics: true, psutil: true, yaml: true } }))\n`,
+    'utf8',
+  )
+
+  const oldPy = process.env.PYTHON_EXECUTABLE
+  process.env.PYTHON_EXECUTABLE = process.execPath
+  try {
+    const result = await bootstrapPythonVirtualEnv({
+      pluginRoot,
+      workspaceRoot,
+      profile: 'full',
+    })
+    assert.equal(result.available, true)
+    assert.equal(result.reused, true)
+    assert.equal(result.installer, 'reused')
+    assert.equal(result.source, 'process-env')
+    assert.equal(result.executable, process.execPath)
+    assert.equal(existsSync(path.join(workspaceRoot, '.venv')), false)
+  } finally {
+    if (oldPy === undefined) delete process.env.PYTHON_EXECUTABLE
+    else process.env.PYTHON_EXECUTABLE = oldPy
+  }
 })

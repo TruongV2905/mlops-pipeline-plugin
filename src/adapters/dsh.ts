@@ -174,6 +174,8 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
                 workspaceRoot: activeWorkspaceRoot,
                 profile,
                 timeoutMs,
+                ...(typeof args.reuseExisting === 'boolean' ? { reuseExisting: args.reuseExisting } : {}),
+                ...(typeof args.force === 'boolean' ? { force: args.force } : {}),
                 ...(exec.signal ? { signal: exec.signal } : {}),
               })
               core.close()

@@ -25,6 +25,22 @@ const FULL_PYTHON_PACKAGES = [
   'ultralytics==8.4.224',
 ] as const
 
+const CORE_REQUIRED_MODULES = [
+  'PIL',
+  'pillow_heif',
+  'google.genai',
+  'googleapiclient',
+  'google.auth',
+  'roboflow',
+  'psutil',
+  'yaml',
+] as const
+
+const FULL_REQUIRED_MODULES = [
+  ...CORE_REQUIRED_MODULES,
+  'ultralytics',
+] as const
+
 export interface BootstrapConfigRecord {
   workspaceRoot: string
   updatedAt: string
@@ -51,6 +67,8 @@ export interface PythonProbeResult {
   available: boolean
   version?: string
   healthCheck?: Record<string, unknown>
+  reused?: boolean
+  installer?: 'reused' | 'uv' | 'pip'
 }
 
 export interface OnboardingStatusReport {
@@ -323,6 +341,18 @@ export async function getOnboardingStatus(options: {
   }
 }
 
+export function hasRequiredProfileModules(
+  healthCheck: Record<string, unknown> | undefined,
+  profile: 'core' | 'full',
+): boolean {
+  if (!healthCheck || healthCheck.supportedPython !== true) return false
+  const modules = healthCheck.modules
+  if (!modules || typeof modules !== 'object' || Array.isArray(modules)) return false
+  const record = modules as Record<string, unknown>
+  const required = profile === 'full' ? FULL_REQUIRED_MODULES : CORE_REQUIRED_MODULES
+  return required.every((name) => record[name] === true)
+}
+
 export async function bootstrapPythonVirtualEnv(options: {
   pluginRoot: string
   workspaceRoot: string
@@ -330,52 +360,176 @@ export async function bootstrapPythonVirtualEnv(options: {
   profile?: 'core' | 'full'
   timeoutMs?: number
   signal?: AbortSignal
+  reuseExisting?: boolean
+  force?: boolean
+  useUv?: boolean
+  pipCacheDir?: string
 }): Promise<PythonProbeResult> {
   const targetVenv = path.join(options.workspaceRoot, '.venv')
   const venvPython = venvPythonPath(options.workspaceRoot)
+  const pluginVenvPython = venvPythonPath(options.pluginRoot)
   const reqPath = path.join(options.pluginRoot, 'requirements.txt')
   const profile = options.profile ?? 'full'
   const timeoutMs = Math.max(30_000, Math.min(options.timeoutMs ?? 600_000, 1_800_000))
+  const reuseExisting = options.reuseExisting ?? true
+  const force = options.force ?? false
 
   const base = options.basePython
     ?? resolvePythonExecutableInfo({
       pluginRoot: options.pluginRoot,
       ...(process.env.PYTHON_EXECUTABLE ? { processEnvExecutable: process.env.PYTHON_EXECUTABLE } : {}),
     })
+
+  if (!force) {
+    if (existsSync(venvPython)) {
+      const wsProbe = probePython(venvPython, options.pluginRoot)
+      if (wsProbe.available && hasRequiredProfileModules(wsProbe.healthCheck, profile)) {
+        return { ...wsProbe, source: 'workspace-venv', reused: true, installer: 'reused' }
+      }
+    }
+    if (reuseExisting) {
+      const reusableCandidates: Array<{ executable: string; source: PythonProbeResult['source'] }> = []
+      const seenExecutables = new Set<string>()
+      const addCandidate = (executable: string, source: PythonProbeResult['source']) => {
+        const key = normalizedPath(executable)
+        if (seenExecutables.has(key)) return
+        seenExecutables.add(key)
+        reusableCandidates.push({ executable, source })
+      }
+      if (process.env.PYTHON_EXECUTABLE?.trim()) {
+        addCandidate(process.env.PYTHON_EXECUTABLE.trim(), 'process-env')
+      }
+      if (existsSync(pluginVenvPython)) {
+        addCandidate(pluginVenvPython, 'plugin-venv')
+      }
+      if (typeof base === 'string') {
+        addCandidate(base, 'direct-config')
+      } else if (base.available && (base.source !== 'system-probe' || !existsSync(pluginVenvPython))) {
+        addCandidate(base.executable, base.source)
+      }
+      for (const candidate of reusableCandidates) {
+        const probe = probePython(candidate.executable, options.pluginRoot)
+        if (probe.available && hasRequiredProfileModules(probe.healthCheck, profile)) {
+          return { ...probe, source: candidate.source, reused: true, installer: 'reused' }
+        }
+      }
+    }
+  }
+
   const baseExec = typeof base === 'string' ? base : base.executable
   if (typeof base !== 'string' && !base.available) {
     throw new PluginError('PYTHON_NOT_FOUND', `No Python >= 3.11 interpreter found (probed ${baseExec})`)
   }
 
+  const resolvedBaseExec = resolveActualPythonExecutable(baseExec) ?? baseExec
+  const pipCacheDir = options.pipCacheDir?.trim()
+    || process.env.PIP_CACHE_DIR?.trim()
+    || path.join(os.homedir(), '.mlops-pipeline', 'pip-cache')
+  await mkdir(pipCacheDir, { recursive: true })
+  const installerEnv: NodeJS.ProcessEnv = { PIP_CACHE_DIR: pipCacheDir }
+
+  const uvAvailable = options.useUv ?? isCommandAvailable('uv', ['--version'])
+  if (uvAvailable) {
+    const installedWithUv = await tryBootstrapWithUv({
+      targetVenv,
+      venvPython,
+      baseExec: resolvedBaseExec,
+      reqPath,
+      profile,
+      timeoutMs,
+      ...(options.signal ? { signal: options.signal } : {}),
+      extraEnv: installerEnv,
+    })
+    if (installedWithUv) {
+      const probe = probePython(venvPython, options.pluginRoot)
+      return { ...probe, source: 'workspace-venv', reused: false, installer: 'uv' }
+    }
+  }
+
   if (!existsSync(venvPython)) {
-    const venvRes = await runBoundedCommand(baseExec, ['-m', 'venv', targetVenv], 120_000, options.signal)
+    const venvRes = await runBoundedCommand(resolvedBaseExec, ['-m', 'venv', targetVenv], 120_000, options.signal, installerEnv)
     if (venvRes.exitCode !== 0) {
       throw new PluginError('PYTHON_BOOTSTRAP_FAILED', formatCommandFailure('Failed to create virtualenv', venvRes))
     }
   }
 
-  const pipCheck = await runBoundedCommand(venvPython, ['-m', 'pip', '--version'], 20_000, options.signal)
+  const pipCheck = await runBoundedCommand(venvPython, ['-m', 'pip', '--version'], 20_000, options.signal, installerEnv)
   if (pipCheck.exitCode !== 0) {
-    const ensure = await runBoundedCommand(venvPython, ['-m', 'ensurepip', '--upgrade'], 120_000, options.signal)
+    const ensure = await runBoundedCommand(venvPython, ['-m', 'ensurepip', '--upgrade'], 120_000, options.signal, installerEnv)
     if (ensure.exitCode !== 0) {
       throw new PluginError('PYTHON_BOOTSTRAP_FAILED', formatCommandFailure('Failed to initialize pip in .venv', ensure))
     }
   }
 
   const installArgs = profile === 'full' && existsSync(reqPath)
-    ? ['-m', 'pip', 'install', '--no-input', '--disable-pip-version-check', '--progress-bar', 'off', '-r', reqPath]
-    : ['-m', 'pip', 'install', '--no-input', '--disable-pip-version-check', '--progress-bar', 'off', ...(profile === 'full' ? FULL_PYTHON_PACKAGES : CORE_PYTHON_PACKAGES)]
+    ? ['-m', 'pip', 'install', '--no-input', '--disable-pip-version-check', '--progress-bar', 'off', '--prefer-binary', '--cache-dir', pipCacheDir, '-r', reqPath]
+    : ['-m', 'pip', 'install', '--no-input', '--disable-pip-version-check', '--progress-bar', 'off', '--prefer-binary', '--cache-dir', pipCacheDir, ...(profile === 'full' ? FULL_PYTHON_PACKAGES : CORE_PYTHON_PACKAGES)]
 
-  const installRes = await runBoundedCommand(venvPython, installArgs, timeoutMs, options.signal)
+  const installRes = await runBoundedCommand(venvPython, installArgs, timeoutMs, options.signal, installerEnv)
   if (installRes.exitCode !== 0) {
     const hint = profile === 'full'
-      ? ' (Tip: retry with profile="core" for lightweight packages first, or increase timeoutSeconds)'
+      ? ' (Tip: retry with profile="core" for lightweight packages first, install `uv` for faster wheel installs, or increase timeoutSeconds)'
       : ''
     throw new PluginError('PYTHON_BOOTSTRAP_FAILED', `${formatCommandFailure('Failed to install Python dependencies', installRes)}${hint}`)
   }
 
   const probe = probePython(venvPython, options.pluginRoot)
-  return { ...probe, source: 'workspace-venv' }
+  return { ...probe, source: 'workspace-venv', reused: false, installer: 'pip' }
+}
+
+async function tryBootstrapWithUv(options: {
+  targetVenv: string
+  venvPython: string
+  baseExec: string
+  reqPath: string
+  profile: 'core' | 'full'
+  timeoutMs: number
+  signal?: AbortSignal
+  extraEnv: NodeJS.ProcessEnv
+}): Promise<boolean> {
+  if (!existsSync(options.venvPython)) {
+    const venvRes = await runBoundedCommand(
+      'uv',
+      ['venv', options.targetVenv, '--python', options.baseExec, '--allow-existing'],
+      120_000,
+      options.signal,
+      options.extraEnv,
+    )
+    if (venvRes.exitCode !== 0 || !existsSync(options.venvPython)) {
+      return false
+    }
+  }
+
+  const installArgs = options.profile === 'full' && existsSync(options.reqPath)
+    ? ['pip', 'install', '--python', options.venvPython, '-r', options.reqPath]
+    : ['pip', 'install', '--python', options.venvPython, ...(options.profile === 'full' ? FULL_PYTHON_PACKAGES : CORE_PYTHON_PACKAGES)]
+
+  const installRes = await runBoundedCommand('uv', installArgs, options.timeoutMs, options.signal, options.extraEnv)
+  return installRes.exitCode === 0
+}
+
+function isCommandAvailable(executable: string, args: readonly string[]): boolean {
+  const res = spawnSync(executable, [...args], {
+    encoding: 'utf8',
+    shell: false,
+    windowsHide: true,
+    stdio: ['ignore', 'ignore', 'ignore'],
+    timeout: 2_000,
+  })
+  return res.status === 0
+}
+
+function resolveActualPythonExecutable(executable: string): string | undefined {
+  const res = spawnSync(executable, ['-c', 'import sys; print(sys.executable)'], {
+    encoding: 'utf8',
+    shell: false,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: 3_000,
+  })
+  if (res.status !== 0) return undefined
+  const resolved = (res.stdout || '').trim()
+  return resolved.length > 0 ? resolved : undefined
 }
 
 interface BoundedCommandOutcome {
@@ -393,6 +547,7 @@ export async function runBoundedCommand(
   args: readonly string[],
   timeoutMs: number,
   abortSignal?: AbortSignal,
+  extraEnv?: NodeJS.ProcessEnv,
 ): Promise<BoundedCommandOutcome> {
   if (abortSignal?.aborted) {
     return { exitCode: null, signal: null, stdout: '', stderr: '', timedOut: false, cancelled: true, errorMessage: 'Operation was cancelled' }
@@ -411,7 +566,7 @@ export async function runBoundedCommand(
         shell: false,
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, PIP_DISABLE_PIP_VERSION_CHECK: '1', PYTHONUNBUFFERED: '1' },
+        env: { ...process.env, ...extraEnv, PIP_DISABLE_PIP_VERSION_CHECK: '1', PYTHONUNBUFFERED: '1' },
       })
     } catch (error) {
       resolve({
