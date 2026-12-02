@@ -48,7 +48,13 @@ def upload(project, data):
             continue
         seen.add(checksum)
         try:
-            response = project.upload(str(image), image_id=checksum, batch_name=data["batchId"], num_retry_uploads=2)
+            response = project.upload(
+                str(image),
+                batch_name=data["batchId"],
+                num_retry_uploads=2,
+                tag_names=[f"sha256-{checksum[:16]}"],
+                metadata={"sha256": checksum},
+            )
             remote_id = _remote_id(response)
             mapping.append({"sha256": checksum, "remoteImageId": remote_id, "path": str(image)})
         except Exception as exc:
@@ -123,8 +129,12 @@ def export_yolo(project, data):
 
 
 def _remote_id(value):
+    if isinstance(value, list) and value:
+        return _remote_id(value[0])
     if isinstance(value, dict):
-        for key in ("id", "image", "imageId", "success"):
+        if isinstance(value.get("image"), dict) and value["image"].get("id"):
+            return str(value["image"]["id"])
+        for key in ("id", "imageId", "success"):
             if value.get(key) not in (None, True, False):
                 return str(value[key])
     for key in ("id", "image_id"):
