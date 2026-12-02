@@ -42,10 +42,12 @@ interface DshCommandsService {
     handler: (invocation: { rawInput?: string }) => DshCommandResult | Promise<DshCommandResult>
   }): () => void
 }
+export type DshInjectHandle = (() => void) | { dispose?: () => void } | void
+
 export interface DshContext {
   tools: DshToolsService
   commands?: DshCommandsService
-  inject?: (services: string[], callback: (ctx: DshContext) => void) => () => void
+  inject?: (services: string[], callback: (ctx: DshContext) => void) => DshInjectHandle
   effect?: (factory: () => void | (() => void) | Promise<() => void>) => void
 }
 
@@ -335,12 +337,19 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
 
   try {
     registerToolsForMode(activeRoleMode)
-    if (ctx.commands?.register) {
-      registerSlashCommands(ctx)
-    } else if (typeof ctx.inject === 'function') {
-      commandDisposers.push(ctx.inject(['commands'], (injectedCtx) => {
+    // Check ctx.inject before touching ctx.commands: Cordis throws
+    // "cannot get property \"commands\" without inject" if ctx.commands is read directly.
+    if (typeof ctx.inject === 'function') {
+      const fork = ctx.inject(['commands'], (injectedCtx) => {
         registerSlashCommands(injectedCtx)
-      }))
+      })
+      if (typeof fork === 'function') {
+        commandDisposers.push(fork)
+      } else if (fork && typeof fork === 'object' && typeof fork.dispose === 'function') {
+        commandDisposers.push(() => fork.dispose!())
+      }
+    } else if (ctx.commands?.register) {
+      registerSlashCommands(ctx)
     }
   } catch (error) {
     disposeRoleTools()

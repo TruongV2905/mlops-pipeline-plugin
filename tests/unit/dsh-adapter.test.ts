@@ -198,3 +198,61 @@ test('DSH adapter blocks role switching when lockAgentRole is true', async () =>
     core.close()
   }
 })
+
+test('DSH adapter uses ctx.inject for commands without accessing ctx.commands directly on strict Cordis contexts', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'mlops-dsh-cordis-'))
+  await createWorkspace(root)
+  const bootstrapPath = path.join(root, 'bootstrap.json')
+  const tools = new Map<string, unknown>()
+  const commands = new Map<string, (inv: { rawInput?: string }) => Promise<DshCommandResult> | DshCommandResult>()
+  let forkDisposed = false
+  let disposer: (() => void) | undefined
+
+  const injectedCtx = {
+    tools: { register: () => () => {} },
+    commands: {
+      register(def: { name: string; handler: (inv: { rawInput?: string }) => Promise<DshCommandResult> | DshCommandResult }) {
+        commands.set(def.name, def.handler)
+        return () => { commands.delete(def.name) }
+      },
+    },
+  } as unknown as DshContext
+
+  const strictCtx = {
+    tools: {
+      register(def: { name: string }) {
+        tools.set(def.name, def)
+        return () => { tools.delete(def.name) }
+      },
+    },
+    inject(services: string[], callback: (ctx: DshContext) => void) {
+      assert.deepEqual(services, ['commands'])
+      callback(injectedCtx)
+      return { dispose: () => { forkDisposed = true } }
+    },
+    effect(factory: () => void | (() => void)) { disposer = factory() || undefined },
+  } as unknown as DshContext
+
+  Object.defineProperty(strictCtx, 'commands', {
+    get() {
+      throw new Error('cannot get property "commands" without inject')
+    },
+  })
+
+  const core = await mountDshTools(strictCtx, {
+    workspaceRoot: root,
+    statePath: ':memory:',
+    pluginRoot: process.cwd(),
+    pythonExecutable: process.execPath,
+    bootstrapPath,
+  })
+  try {
+    assert.ok(tools.size > 0)
+    assert.equal(commands.has('mlops-role'), true)
+  } finally {
+    disposer?.()
+    assert.equal(forkDisposed, true)
+    assert.equal(commands.size, 0)
+    core.close()
+  }
+})
