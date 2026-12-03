@@ -138,6 +138,61 @@ def resolve_under_root(root: Path, raw: str) -> Path | None:
     return None
 
 
+class _SerialPool:
+    """Small ThreadPool-compatible adapter for restricted Windows sandboxes."""
+
+    def __init__(self, processes: int | None = None, *_args, **_kwargs):
+        self.processes = processes
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, _exc_type, _exc, _traceback):
+        return False
+
+    def imap(self, function, iterable):
+        return map(function, iterable)
+
+    def imap_unordered(self, function, iterable):
+        return map(function, iterable)
+
+    def map(self, function, iterable):
+        return list(map(function, iterable))
+
+    def close(self):
+        pass
+
+    def join(self):
+        pass
+
+    def terminate(self):
+        pass
+
+
+def configure_ultralytics_for_sandbox(read_only_dataset: bool = False) -> bool:
+    """Avoid named-pipe label scans and optional cache writes in restricted hosts.
+
+    Ultralytics imports ``ThreadPool`` into ``ultralytics.data.dataset``.  Some
+    Windows sandboxes deny the named-pipe operations used by that pool.  The
+    serial adapter preserves the SDK's iterator contract at the cost of a
+    slower first scan.  Golden-set evaluation also disables the SDK cache
+    writer so the protected dataset remains byte-for-byte unchanged.
+    """
+    enabled = os.environ.get("MLOPS_SERIAL_DATASET_SCAN", "1" if os.name == "nt" else "0").casefold()
+    if enabled not in ("1", "true", "yes", "on") and not read_only_dataset:
+        return False
+    try:
+        from ultralytics.data import dataset as dataset_module
+    except (ImportError, ModuleNotFoundError):
+        return False
+    if enabled in ("1", "true", "yes", "on"):
+        dataset_module.ThreadPool = _SerialPool
+    if read_only_dataset and hasattr(dataset_module, "save_dataset_cache_file"):
+        dataset_module.save_dataset_cache_file = lambda *_args, **_kwargs: None
+    return True
+
+
 def sha256_file(file_path: Path, max_bytes: int | None = None) -> str:
     digest = hashlib.sha256()
     total = 0

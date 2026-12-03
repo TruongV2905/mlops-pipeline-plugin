@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { mkdtemp, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -112,6 +113,14 @@ test('tool execution loads per-workspace .env without leaking across workspaces'
   const resA = await registry.execute({ tool: 'env_probe', agent: 'data-agent', workspaceId: 'alpha', runId: 'r1', traceId: 't1', input: {} })
   assert.equal(resA.terminal.data.value, 'from-alpha')
   assert.equal(resA.terminal.data.googleAuthPath, path.join((await workspaces.resolve('alpha')).root, 'secrets', 'alpha-sa.json'))
+  const alphaRuntime = path.join(wsA, '.runtime')
+  assert.equal(resA.terminal.data.temp, path.join(alphaRuntime, 'tmp'))
+  assert.equal(resA.terminal.data.tmp, path.join(alphaRuntime, 'tmp'))
+  assert.equal(resA.terminal.data.tmpdir, path.join(alphaRuntime, 'tmp'))
+  assert.equal(resA.terminal.data.mplConfigDir, path.join(alphaRuntime, 'matplotlib'))
+  assert.equal(resA.terminal.data.yoloConfigDir, path.join(alphaRuntime, 'ultralytics'))
+  assert.equal(resA.terminal.data.serialDatasetScan, '1')
+  assert.equal(existsSync(path.join(alphaRuntime, 'tmp')), true)
 
   const resB = await registry.execute({ tool: 'env_probe', agent: 'data-agent', workspaceId: 'beta', runId: 'r1', traceId: 't2', input: {} })
   assert.equal(resB.terminal.data.value, 'from-root')

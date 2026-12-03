@@ -15,7 +15,9 @@ Tài liệu để chạy kiểm thử end-to-end trên workspace `D:\test_harnes
 | Python deps | `ultralytics` ❌, `torch` ❌, `yaml` ✅, `PIL` ✅, `roboflow` ✅ | ⛔ chặn T3/T4 |
 | `golden_test_set/` | 0 file | ⛔ chặn T4 |
 | `models/` | 0 file (không có `.pt`) | ⛔ chặn T3 baseline + T4 so sánh |
-| `datasets/v1/` | 5 file (1 ảnh + 1 label + data.yaml) | ✅ có dữ liệu tối thiểu |
+| `datasets/v1/` | 5 file, `data.yaml` **thô** (`../train/images`), không có `.orig` | ⚠️ tải bằng script SDK tay, **không phải** `export_yolo` |
+| `datasets/v2/` | 6 file, `data.yaml` chuẩn hoá + `.orig` | ✅ `export_yolo` (version 1, 00:12) |
+| `datasets/v3/` | 6 file, `data.yaml` chuẩn hoá + `.orig`, `version: 2` | ✅ `export_yolo` vào **thư mục rỗng có sẵn** (04:28) |
 | `runs/`, `reports/` | trống / chưa tồn tại | — |
 | `config.yaml` | `mode: cloud`, `minMap50: 0.5`, `minRecallByClass: {}` | ✅ |
 | Role đang mount | `data-agent` (9 tool data + 8 core) | ⛔ chặn T3/T4 |
@@ -117,12 +119,13 @@ FAIL điển hình: `DRIVE_CREDENTIALS_MISSING` (thiếu `GOOGLE_APPLICATION_CRE
 | T2.1 | Upload batch | `roboflow_upload(imagePaths=["images/processed/<f>.jpg"], batchId="e2e-batch-01")` | `status: SUCCESS`, `uploadedCount == 1`, `failureCount == 0` |
 | T2.2 | Lấy remote id | `read_tool_artifact(artifactRef=<từ T2.1>)` | có list remote id |
 | T2.3 | Verify annotation | `verify_batch(remoteIds=[...], batchId="e2e-batch-01", evidencePath="artifacts/verify-e2e-01.json")` | `SUCCESS`, file evidence tồn tại |
-| T2.4 | Tạo version | `generate_version(batchId="e2e-batch-01", evidencePath=..., settings={...})` | version `generating: false`, `progress: 1`, `images >= 1` |
-| T2.5 | **Export YOLO** | `export_yolo(versionId=<v>, destination="datasets/v1")` | **`status: SUCCESS`**, `dataYaml` trỏ tới file thật |
+| T2.4 | Tạo version | `generate_version(batchId="e2e-batch-02", evidencePath=..., settings={...})` | version **thật** xuất hiện trong `project.versions()` — **không** tin `versionId` tool trả về (hiện là `"None"`, xem D.5.1) |
+| T2.5 | **Export YOLO** | `export_yolo(versionId=<v>, destination="datasets/v2")` | **`status: SUCCESS`**, `dataYaml` trỏ tới file thật — ✅ đã chứng minh 2026-12-03 |
 | T2.6 | Kiểm tra `data.yaml` | đọc file | `train` **không** bắt đầu bằng `../`; có `nc`, `names` |
-| T2.7 | Xuất lần 2 vào cùng chỗ | `export_yolo(versionId=<v>, destination="datasets/v1")` | `VERSION_IMMUTABLE` (không ghi đè) |
-| T2.8 | **Audit** | `audit_dataset(datasetPath="datasets/v1")` | `passed: true`, `splitCounts.train >= 1` |
-| T2.9 | Audit với golden | `audit_dataset(datasetPath="datasets/v1", goldenPath="golden_test_set")` | không `GOLDEN_LEAKAGE` khi golden rỗng |
+| T2.7 | Xuất lần 2 vào cùng chỗ | `export_yolo(versionId=<v>, destination="datasets/v2")` | `VERSION_IMMUTABLE` (không ghi đè) |
+| T2.8 | **Audit** trên v2 | `audit_dataset(datasetPath="datasets/v2")` | `splitCounts.train == 1`; `CLASS_SUBSET` có `severity: "warning"` |
+| T2.8b | Audit đạt `passed: true` | version có **cả `train` + `val`** (≥ 3 ảnh, `valid: 20`) | không còn `SPLIT_MISSING` |
+| T2.9 | Audit với golden | `audit_dataset(datasetPath="datasets/v2", goldenPath="golden_test_set")` | không `GOLDEN_LEAKAGE` khi golden rỗng |
 
 `settings` cho `generate_version` (bắt buộc có cả 2 key, nếu thiếu SDK raise `augmentation and preprocessing keys are required`):
 
@@ -177,7 +180,7 @@ rồi **restart DSH**. Sau restart, danh sách tool phải có `probe_hardware`,
 | T3.3 | Chặn config lạ | `start_training(config={"foo":1}, ...)` | `TRAIN_CONFIG_INVALID` |
 | T3.4 | Chặn vượt giới hạn | `config={"epochs": 200}` khi `maxEpochs: 100` | lỗi validate (không chạy) |
 | T3.5 | Chặn thiếu weights | `config={"modelPath":"models/missing.pt"}` | `MODEL_WEIGHTS_MISSING` |
-| T3.6 | **Train thật** | `start_training(datasetPath="datasets/v1", attempt=0, config={"modelPath":"models/base/yolo11n.pt","epochs":3,"imgsz":640,"batch":2,"device":"cpu","workers":0})` | chạy, có `STAGE_PROGRESS`, kết thúc có `best.pt` |
+| T3.6 | **Train thật** | `start_training(datasetPath="datasets/v2", attempt=0, config={"modelPath":"models/base/yolo11n.pt","epochs":3,"imgsz":640,"batch":2,"device":"cpu","workers":0})` | chạy, có `STAGE_PROGRESS`, kết thúc có `best.pt` |
 | T3.7 | Log chẩn đoán | `read_stderr(maxLines=50)` | trả tail **đã redact**, không lộ path tuyệt đối bí mật/API key |
 | T3.8 | Stop | gọi `start_training` rồi `stop_training()` | process tree chết, `training-process.json` → `STOPPED` |
 | T3.9 | Đọc stats | `query_run_stats(limit=20, includeEvents=true)` | có event train, không trả SQL tuỳ ý |
@@ -285,6 +288,7 @@ Chỉ coi là E2E **đạt** khi tất cả dưới đây đúng:
 - [ ] **T2.8 PASS** (`audit_dataset.passed == true`, `splitCounts.train >= 1`)
 - [ ] T2.9 không có `GOLDEN_LEAKAGE`
 - [ ] T3.6 tạo được `best.pt` thật, T3.7 log đã redact
+- [ ] `generate_version` trả `versionId` thật, không phải `"None"` (bug D.5.1)
 - [ ] T4.2/T4.3 cùng `goldenChecksum`; T4.5 ra `delta` + `recommendation`
 - [ ] T4.6 chứng minh config mới có hiệu lực **không cần restart** (cache đã sửa)
 - [ ] T4.8 `models/production` không đổi
@@ -343,13 +347,13 @@ Remove-Item -Force "$ws\artifacts\verify-e2e-01.json"
    "augmentation":{}}}
 
 // T2.5
-{"workspaceId":"ganoderma","runId":"e2e-01","versionId":"<v>","destination":"datasets/v1"}
+{"workspaceId":"ganoderma","runId":"e2e-01","versionId":"<v>","destination":"datasets/v2"}
 
 // T2.8
-{"workspaceId":"ganoderma","runId":"e2e-01","datasetPath":"datasets/v1"}
+{"workspaceId":"ganoderma","runId":"e2e-01","datasetPath":"datasets/v2"}
 
 // T3.6
-{"workspaceId":"ganoderma","runId":"e2e-01","datasetPath":"datasets/v1","attempt":0,
+{"workspaceId":"ganoderma","runId":"e2e-01","datasetPath":"datasets/v2","attempt":0,
  "config":{"modelPath":"models/base/yolo11n.pt","epochs":3,"imgsz":640,"batch":2,"device":"cpu","workers":0}}
 
 // T4.2
@@ -375,12 +379,126 @@ Remove-Item -Force "$ws\artifacts\verify-e2e-01.json"
 |---|---|
 | Run + event + artifact | `.mlops/state.sqlite`; hoặc `query_run_stats`, `read_tool_artifact` |
 | Log train | `runs/<runId>/training-stderr.log`, `runs/<runId>/training-process.json` |
-| Dataset export | `datasets/v1/` (`data.yaml`, `data.yaml.orig`) |
+| Dataset export | `datasets/v2/` (`data.yaml`, `data.yaml.orig`) |
 | Weights/artifact train | `runs/<runId>/.../best.pt`, `artifacts/` |
 | Report eval | `reports/<runId>/*.json`, `*.md` |
 
 ## Phụ lục C — Ba câu hỏi cần trả lời trước khi ký E2E
 
-1. `compare_models` **không** dùng `minMap50` — đây là thiết kế hay thiếu sót? (Phần 6.4)
+1. ~~`compare_models` **không** dùng `minMap50`~~ → **đã rõ**: `ganoderma/AGENTS.md` ghi "Minimum mAP50 reference: 0.5" và "Never recommend promotion when candidate mAP50 decreases below baseline". Nghĩa là 0.5 chỉ là **tham chiếu**, luật chặn là *không được giảm so với baseline* — đúng như code. Không cần sửa.
 2. Version Roboflow chỉ chứa subset class → chấp nhận `CLASS_SUBSET` warning, hay buộc mọi version phải đủ 4 class? (Ảnh hưởng T2.8)
 3. Promote model lên `models/production` hiện **không có tool** — thao tác tay hay bổ sung tool?
+
+---
+
+## Phụ lục D — Kết quả chạy thật ngày 2026-12-03 (làm mốc so sánh)
+
+### D.1 `export_yolo` — ✅ PASS (T2.5)
+
+```
+export_yolo(versionId="1", destination="datasets/v2")
+→ SUCCESS, durationMs 9216, artifactRef art_9e5fd345-8c30-4c70-8b57-bce24e97862f
+```
+
+Kết quả trên đĩa `datasets/v2/`:
+
+| File | Ghi chú |
+|---|---|
+| `data.yaml` (261 B) | `train: train/images`, `nc: 1`, `names: [maturing]` — **đã chuẩn hoá** |
+| `data.yaml.orig` (311 B) | bản gốc giữ nguyên với `../train/images` |
+| `train/images/...jpg` + `train/labels/...txt` | 62.516 B / 44 B |
+| `README.dataset.txt`, `README.roboflow.txt` | từ Roboflow |
+
+→ Lỗi 1 (`DATA_YAML_MISSING`) **đã đóng**. Trước khi vá, cùng lệnh này thất bại 3 lần (event 19, 21, 23 trong `.mlops/state.sqlite`).
+
+### D.2 `audit_dataset` trên v2 — ⚠️ FAILED có kiểm soát (không phải lỗi plugin)
+
+```
+{"passed": false,
+ "splitCounts": {"train": 1},
+ "classDistribution": {"maturing": 1},
+ "counts": {"missingLabels":0,"corruptImages":0,"invalidLabels":0,
+            "splitLeakage":0,"goldenLeakage":0,"findings":2}}
+findings:
+  CLASS_SUBSET    version covers 1/4 workspace classes; missing=[primordium, fruiting, harvest_ready]   severity=warning
+  SPLIT_MISSING   Required split val is missing                                                        severity=error
+```
+
+Đọc `tools/audit_dataset.py`: `SPLIT_MISSING` là `error` cho `train`/`val` (`test` được bỏ qua). Version chỉ có **1 ảnh** nên Roboflow chỉ sinh split `train`, không có `val` → `passed:false` là **đúng logic**, và `CLASS_SUBSET` đã là `warning` như bản vá mong đợi.
+
+**Hệ quả cho E2E:** muốn T2.8b PASS phải có version ≥ 3 ảnh với `valid: 20` để Roboflow sinh split `val`. Đây là giới hạn dữ liệu, không phải bug.
+
+### D.3 Bài học khi đọc bằng chứng
+
+`datasets/v1` (23:24) **không phải** do `export_yolo` tạo: `data.yaml` vẫn thô, không có `.orig`, và trong DB không có bản ghi `TOOL_RESULT` nào cho `export_yolo` — chỉ có 3 `TOOL_ERROR`. Khi cần biết một tool đã chạy hay chưa, tra `.mlops/state.sqlite` (`events`, `tool_artifacts`), đừng suy từ file trên đĩa.
+
+### D.4 `export_yolo` — nhánh Lỗi 1 (thư mục rỗng có sẵn) ✅ PASS
+
+Đây là đúng dòng code đã sửa: `if destination.exists(): ... destination.rmdir()`.
+
+```
+mkdir datasets\v3        (thư mục rỗng, đã tồn tại)
+export_yolo(versionId="2", destination="datasets/v3")
+→ SUCCESS, durationMs 10558, artifactRef art_2779a8da-2c3a-47ad-9429-dec1eb25b566
+```
+
+Kết quả `datasets/v3/`:
+
+| File | Ghi chú |
+|---|---|
+| `data.yaml` (261 B) | `train: train/images`, `version: 2` — chuẩn hoá |
+| `data.yaml.orig` (311 B) | giữ nguyên `../train/images` |
+| `train/images/...jpg`, `train/labels/...txt` | 62.516 B / 44 B |
+
+Không còn thư mục tạm `.v3.*.partial` → nhánh `staging.rename()` sạch.
+
+**Tổng kết 3 nhánh `export_yolo`:**
+
+| Nhánh | Kết quả |
+|---|---|
+| Destination mới | ✅ SUCCESS (v2) |
+| Destination rỗng có sẵn (Lỗi 1) | ✅ SUCCESS (v3) — bản vá hoạt động |
+| Destination có dữ liệu | ✅ `VERSION_IMMUTABLE` |
+
+### D.5 Bốn vấn đề mới phát hiện khi chạy E2E (chưa có trong MLOPS-PLUGIN-BUGS.md)
+
+**1. `generate_version` trả `versionId: "None"`** — không dùng được output để export.
+
+```json
+{"status":"SUCCESS","versionId":"None","durationMs":5306}
+```
+
+Nguyên nhân: `tools/roboflow_manager.py:109`
+
+```python
+version_id = getattr(version, "version", None) or getattr(version, "id", None) or _remote_id(version)
+```
+
+`project.generate_version(...)` trả **dict**, không phải object → cả 3 nhánh `getattr` đều `None` → chuỗi `"None"`. Đã xác nhận version thật là `2` bằng `project.versions()`. Sửa: `version.get("version") or version.get("id")` khi là dict.
+
+**2. `verify_batch` không hề truy vấn Roboflow.** Đọc `roboflow_manager.py:66-90`: nếu không có `evidencePath` nó trả về `verified: false` kèm lý do "SDK surface does not expose annotation completeness"; nếu có thì nó chỉ **đọc file JSON** do người dùng cung cấp. Vì vậy `verified: true` ở lần chạy này là `"source": "manual_evidence"` — bằng chứng do tôi tạo tay, không phải xác thực từ Roboflow. Tên tool gây hiểu nhầm; E2E phải ghi rõ điều này.
+
+**3. `generate_version` bắt approval mà GUI không có answerer.**
+
+```
+Error: Approval is required for dataset-version
+```
+
+Cách gỡ (đã dùng, đã khai báo approver là `truongvu-via-chat`):
+
+```powershell
+node dist/src/cli.js approve --workspace-root D:\test_harness\test_v1 `
+  --workspace ganoderma --run smoke-test-01 --action dataset-version `
+  --config-file <file.json> --approver <tên> --ttl-seconds 900
+```
+
+File `config-file` phải chứa **đúng** input của tool sau khi adapter bỏ `workspaceId/runId/approvalId` (`adapters/dsh.js:159`), tức chỉ `{batchId, evidencePath, settings}`; hash là SHA-256 của JSON đã sort key. Lệch một trường là `APPROVAL_BINDING_MISMATCH`.
+
+**4. Version 1 biến mất khỏi Roboflow trong lúc đang test.**
+
+- `00:12:57` export từ version 1 thành công.
+- `00:20:42` cùng version 1 → `Version number 1 is not found`.
+- `project.versions() == []`, `get_version_information() == []`, nhưng `project.splits == {'train': 1}` (ảnh vẫn còn).
+- `04:27` tạo version mới → Roboflow cấp **version 2**.
+
+Chưa xác định nguyên nhân (nghi thao tác UI xoá version). Bài học: **luôn ghi lại `versionId` thật từ UI/API**, đừng tin số version do tool trả về (xem vấn đề 1).

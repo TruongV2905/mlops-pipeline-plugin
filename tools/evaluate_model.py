@@ -6,7 +6,7 @@ import json
 import sys
 from pathlib import Path
 
-from common import ToolError, emit, guard_path, run, sha256_file
+from common import ToolError, configure_ultralytics_for_sandbox, emit, guard_path, run, sha256_file
 
 
 def evaluate(request, data):
@@ -21,8 +21,11 @@ def evaluate(request, data):
     actual_checksum = checksum_tree(golden_yaml.parent)
     if data["goldenChecksum"] != actual_checksum:
         raise ToolError("INVALID_GOLDEN_SET", "Golden manifest checksum does not match the fixed set", {"actualChecksum": actual_checksum})
+    configure_ultralytics_for_sandbox(read_only_dataset=True)
     emit(request, "STAGE_PROGRESS", {"stage": "EVALUATING", "modelRole": data["modelRole"], "status": "STARTED"})
-    allowed = {key: value for key, value in data["config"].items() if key in {"imgsz", "batch", "device", "workers", "conf", "iou", "seed"}}
+    allowed_keys = {"imgsz", "batch", "device", "workers", "conf", "iou", "seed"}
+    allowed = {key: value for key, value in data["config"].items() if key in allowed_keys}
+    ignored_keys = sorted(set(data["config"]) - allowed_keys)
     eval_run_dir = guard_path(data["workspaceRoot"], str(Path(data["workspaceConfig"]["paths"]["runs"]) / request["runId"]), mutation=True)
     eval_run_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -51,14 +54,21 @@ def evaluate(request, data):
         "perClass": per_class, "confusionMatrix": matrix.tolist() if hasattr(matrix, "tolist") else None,
     }
     emit(request, "EVAL_SUMMARY", {"modelRole": data["modelRole"], "goldenChecksum": actual_checksum, **metrics})
-    return {"source": "ultralytics-local", "modelRole": data["modelRole"], "modelPath": str(model_path), "modelSha256": sha256_file(model_path), "goldenChecksum": actual_checksum, "metrics": metrics}
+    final_checksum = checksum_tree(golden_yaml.parent)
+    if final_checksum != actual_checksum:
+        raise ToolError("GOLDEN_SET_MUTATED", "Evaluation changed protected Golden Test Set content", {"before": actual_checksum, "after": final_checksum})
+    return {"source": "ultralytics-local", "modelRole": data["modelRole"], "modelPath": str(model_path), "modelSha256": sha256_file(model_path), "goldenChecksum": actual_checksum, "metrics": metrics, "ignoredConfigKeys": ignored_keys}
 
 
 def checksum_tree(root: Path):
     digest = hashlib.sha256()
-    for item in sorted(path for path in root.rglob("*") if path.is_file()):
+    for item in sorted(path for path in root.rglob("*") if path.is_file() and item_is_golden_content(path)):
         digest.update(item.relative_to(root).as_posix().encode("utf-8")); digest.update(b"\0"); digest.update(sha256_file(item).encode("ascii")); digest.update(b"\n")
     return digest.hexdigest()
+
+
+def item_is_golden_content(path: Path):
+    return path.suffix.casefold() != ".cache" and not path.name.casefold().endswith(".cache")
 
 
 def number_at(values, index):

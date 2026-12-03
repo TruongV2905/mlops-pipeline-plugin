@@ -16,6 +16,7 @@ def compare(_request, data):
     delta = {key: float(cm[key]) - float(bm[key]) for key in required}
     evaluation_policy = data["workspaceConfig"].get("evaluation") or {}
     min_recall_by_class = evaluation_policy.get("minRecallByClass") or {}
+    warnings = [] if min_recall_by_class else ["NO_RECALL_THRESHOLDS_CONFIGURED"]
     requested_class = data.get("className")
     if requested_class:
         target_thresholds = {requested_class: min_recall_by_class[requested_class]} if requested_class in min_recall_by_class else {}
@@ -39,6 +40,7 @@ def compare(_request, data):
         "delta": delta,
         "recommendation": recommendation,
         "reason": "; ".join(reasons),
+        "warnings": warnings,
         "productionChanged": False,
     }
 

@@ -71,11 +71,13 @@ test('DSH adapter supports live role switching and /mlops-role command without r
   await createWorkspace(root)
   const bootstrapPath = path.join(root, 'bootstrap.json')
   const tools = new Map<string, { execute: (args: Record<string, unknown>, exec: { signal?: AbortSignal }) => Promise<unknown> }>()
+  const registrationCounts = new Map<string, number>()
   const commands = new Map<string, (inv: { rawInput?: string }) => Promise<DshCommandResult> | DshCommandResult>()
   let disposer: (() => void) | undefined
   const ctx = {
     tools: {
       register(def: { name: string; execute: (args: Record<string, unknown>, exec: { signal?: AbortSignal }) => Promise<unknown> }) {
+        registrationCounts.set(def.name, (registrationCounts.get(def.name) ?? 0) + 1)
         tools.set(def.name, { execute: def.execute })
         return () => { tools.delete(def.name) }
       },
@@ -134,6 +136,7 @@ test('DSH adapter supports live role switching and /mlops-role command without r
     assert.equal(tools.has('start_training'), true)
     assert.equal(tools.has('eval_golden_set'), true)
     assert.equal(tools.has('compare_models'), true)
+    assert.equal(registrationCounts.get('create_run'), 1, 'shared tools must not be disposed and re-registered during live role switches')
 
     // Preconditions still enforced in 'all' mode
     await tools.get('create_run')!.execute({ workspaceId: 'ganoderma-v1', runId: 'r_all' }, {})

@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { mountDshTools, type DshContext } from '../../src/adapters/dsh.js'
-import { bootstrapPythonVirtualEnv, Config, getOnboardingStatus, hasRequiredProfileModules, resolvePythonExecutableInfo, runBoundedCommand } from '../../src/index.js'
+import { bootstrapPythonVirtualEnv, Config, getOnboardingStatus, hasRequiredProfileModules, listDiscoveredWorkspaces, resolvePythonExecutableInfo, runBoundedCommand } from '../../src/index.js'
 import { GuardrailError, ValidationError } from '../../src/errors.js'
 import { createWorkspace } from '../helpers.js'
 
@@ -159,6 +159,16 @@ test('resolvePythonExecutableInfo auto-detects workspace .venv before plugin .ve
   })
   assert.equal(detected.executable, venvPy)
   assert.equal(detected.source, 'workspace-venv')
+})
+
+test('workspace discovery ignores runtime output directories that are not workspaces', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'mlops-discovery-'))
+  await createWorkspace(root, 'real-workspace')
+  await mkdir(path.join(root, 'runs', 'eval'), { recursive: true })
+  await mkdir(path.join(root, 'reports'), { recursive: true })
+  const workspaces = await listDiscoveredWorkspaces(root)
+  assert.deepEqual(workspaces.map((item) => item.workspaceId), ['real-workspace'])
+  assert.equal(workspaces[0]?.valid, true)
 })
 
 test('runBoundedCommand terminates hanging subprocesses on timeout and AbortSignal', async () => {

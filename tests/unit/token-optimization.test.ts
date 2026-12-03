@@ -147,6 +147,15 @@ test('TO-04: 1000-image output is compacted, persisted, and retrievable with wor
   assert.equal(page1.terminal.data.totalItems, 1000)
   assert.equal(page1.terminal.data.hasMore, true)
 
+  store.saveToolArtifact('art_object', 'ws-a', 'r1', 'compare_models', { recommendation: 'KEEP_BASELINE', productionChanged: false })
+  const objectPage = await registry.execute({
+    tool: 'read_tool_artifact', agent: 'data-agent', workspaceId: 'ws-a', runId: 'r1', traceId: 't1',
+    input: { artifactRef: 'art_object', offset: 0, limit: 20 },
+  })
+  assert.equal(objectPage.terminal.data.totalItems, 2)
+  assert.equal(objectPage.terminal.data.hasMore, false)
+  assert.deepEqual(objectPage.terminal.data.page, { fields: { recommendation: 'KEEP_BASELINE', productionChanged: false } })
+
   await assert.rejects(registry.execute({
     tool: 'read_tool_artifact',
     agent: 'data-agent',

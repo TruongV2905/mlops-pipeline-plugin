@@ -8,6 +8,10 @@ from common import ToolError, guard_path, run, sha256_file, utc_now
 
 
 def generate(request, data):
+    comparison_checksum = data.get("comparison", {}).get("goldenChecksum")
+    evaluation_checksum = data.get("evaluation", {}).get("goldenChecksum")
+    if not comparison_checksum or comparison_checksum != evaluation_checksum:
+        raise ToolError("INVALID_GOLDEN_SET", "Comparison and evaluation must reference the same Golden Test Set checksum")
     destination = guard_path(data["workspaceRoot"], data["destinationDir"], mutation=True)
     destination.mkdir(parents=True, exist_ok=True)
     json_path = destination / f"{request['runId']}-evaluation.json"

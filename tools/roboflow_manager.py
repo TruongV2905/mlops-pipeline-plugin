@@ -106,7 +106,12 @@ def generate_version(project, data):
         version = project.generate_version(data["settings"])
     except Exception as exc:
         raise ToolError("ROBOFLOW_VERSION_FAILED", "Roboflow dataset version generation failed", {"error": str(exc)}) from exc
-    version_id = getattr(version, "version", None) or getattr(version, "id", None) or _remote_id(version)
+    if isinstance(version, dict):
+        version_id = version.get("version") or version.get("id") or _remote_id(version)
+    else:
+        version_id = getattr(version, "version", None) or getattr(version, "id", None) or _remote_id(version)
+    if version_id is None or str(version_id).casefold() == "none":
+        raise ToolError("ROBOFLOW_VERSION_ID_MISSING", "Roboflow created a version but did not return a usable version ID")
     return {
         "source": "roboflow-python-sdk", "versionId": str(version_id), "batchId": data["batchId"],
         "evidenceSha256": sha256_file(evidence), "previousDataRetention": "SDK_PROJECT_VERSION_SEMANTICS_NOT_COUNT_VERIFIED",

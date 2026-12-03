@@ -16,7 +16,7 @@ const TRANSITIONS: Readonly<Record<RunStage, readonly RunStage[]>> = {
   EXPORTING: ['AUDITING', 'FAILED', 'CANCELLED'],
   AUDITING: ['WAITING_TRAIN_APPROVAL', 'FAILED', 'CANCELLED'],
   WAITING_TRAIN_APPROVAL: ['TRAINING', 'FAILED', 'CANCELLED'],
-  TRAINING: ['EVALUATING', 'WAITING_RETRY_APPROVAL', 'FAILED', 'CANCELLED'],
+  TRAINING: ['EVALUATING', 'WAITING_TRAIN_APPROVAL', 'WAITING_RETRY_APPROVAL', 'FAILED', 'CANCELLED'],
   WAITING_RETRY_APPROVAL: ['TRAINING', 'FAILED', 'CANCELLED'],
   EVALUATING: ['COMPLETED', 'FAILED', 'CANCELLED'],
   COMPLETED: [], FAILED: [], CANCELLED: [],
@@ -131,8 +131,10 @@ export class Orchestrator {
       })
       if (tool === 'start_training' && result.terminal.type === 'TOOL_ERROR') {
         const current = this.requireRun(workspaceId, runId)
-        if (result.terminal.data.code === 'CUDA_OOM' && current.attempts < 2) this.transition(workspaceId, runId, 'WAITING_RETRY_APPROVAL', 'CUDA OOM supports a bounded approved retry')
-        else this.transition(workspaceId, runId, 'FAILED', `Training failed: ${String(result.terminal.data.code ?? 'UNKNOWN')}`)
+        const code = String(result.terminal.data.code ?? 'UNKNOWN')
+        if (code === 'CUDA_OOM' && current.attempts < 2) this.transition(workspaceId, runId, 'WAITING_RETRY_APPROVAL', 'CUDA OOM supports a bounded approved retry')
+        else if (RECOVERABLE_TRAINING_ERRORS.has(code)) this.transition(workspaceId, runId, 'WAITING_TRAIN_APPROVAL', `Recoverable training environment error: ${code}; a fresh approval is required`)
+        else this.transition(workspaceId, runId, 'FAILED', `Training failed: ${code}`)
       }
       if (tool === 'stop_training' && result.terminal.type === 'TOOL_RESULT' && result.terminal.data.confirmedStopped === true) {
         const current = this.requireRun(workspaceId, runId)
@@ -142,7 +144,11 @@ export class Orchestrator {
     } catch (error) {
       if (tool === 'start_training' && authorizedTraining) {
         const current = this.requireRun(workspaceId, runId)
-        if (current.stage === 'TRAINING') this.transition(workspaceId, runId, 'FAILED', 'Training subprocess failed before a valid terminal result')
+        if (current.stage === 'TRAINING') {
+          const code = error instanceof PluginError ? error.code : 'UNKNOWN'
+          if (RECOVERABLE_TRAINING_ERRORS.has(code)) this.transition(workspaceId, runId, 'WAITING_TRAIN_APPROVAL', `Recoverable training subprocess error: ${code}; a fresh approval is required`)
+          else this.transition(workspaceId, runId, 'FAILED', `Training subprocess failed before a valid terminal result: ${code}`)
+        }
       }
       throw error
     }
@@ -167,3 +173,15 @@ export class Orchestrator {
     return run
   }
 }
+
+const RECOVERABLE_TRAINING_ERRORS = new Set([
+  'DEPENDENCY_MISSING',
+  'TEMP_DIR_MISSING',
+  'NMS_CUDA_MISMATCH',
+  'SANDBOX_DATASET_SCAN_FAILED',
+  'UNEXPECTED_TOOL_ERROR',
+  'SUBPROCESS_SPAWN_FAILED',
+  'SUBPROCESS_FAILED',
+  'TOOL_TIMEOUT',
+  'OUTPUT_LIMIT_EXCEEDED',
+])

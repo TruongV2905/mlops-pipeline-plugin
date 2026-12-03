@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { mkdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { SCHEMA_VERSION, type JsonObject, type ToolDefinition, type ToolExecutionResult, type ToolInvocation } from './contracts.js'
 import { ApprovalGate, hashApprovalConfig } from '../guardrails/approval_gate.js'
@@ -72,6 +72,7 @@ export class ToolRegistry {
       if (definition.script === '@core') return this.executeCore(definition, invocation, identity)
       const envPath = await this.workspaces.guard(invocation.workspaceId, '.env', 'read')
       const workspaceEnv = resolveEnvPaths(filterNonEmptyEnv(await loadEnvFile(envPath.absolutePath)), workspace.root)
+      const runtimeEnvironment = await preparePythonRuntimeEnvironment(workspace.root, workspaceEnv)
       const executableOverride = workspaceEnv.PYTHON_EXECUTABLE
       const tmConfig = resolveTokenManagementConfig(workspace.config)
 
@@ -184,7 +185,7 @@ export class ToolRegistry {
             if (event.type !== 'TOOL_RESULT' && event.type !== 'TOOL_ERROR') streamedEvents.push(this.events.ingest(event))
           },
           {
-            environment: workspaceEnv,
+            environment: runtimeEnvironment,
             ...(executableOverride ? { executable: executableOverride } : {}),
           },
         )
@@ -414,6 +415,26 @@ export class ToolRegistry {
         ttlSeconds: cacheTtlSeconds,
       })
     }
+  }
+}
+
+async function preparePythonRuntimeEnvironment(workspaceRoot: string, workspaceEnv: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv> {
+  const tempDir = path.join(workspaceRoot, '.runtime', 'tmp')
+  const matplotlibDir = path.join(workspaceRoot, '.runtime', 'matplotlib')
+  const ultralyticsDir = path.join(workspaceRoot, '.runtime', 'ultralytics')
+  await Promise.all([
+    mkdir(tempDir, { recursive: true }),
+    mkdir(matplotlibDir, { recursive: true }),
+    mkdir(ultralyticsDir, { recursive: true }),
+  ])
+  return {
+    ...workspaceEnv,
+    TEMP: tempDir,
+    TMP: tempDir,
+    TMPDIR: tempDir,
+    MPLCONFIGDIR: matplotlibDir,
+    YOLO_CONFIG_DIR: ultralyticsDir,
+    MLOPS_SERIAL_DATASET_SCAN: '1',
   }
 }
 

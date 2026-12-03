@@ -65,11 +65,16 @@ def audit(_request, data):
                     class_counts[parsed] += 1
     leakage = [{"sha256": digest, "occurrences": values} for digest, values in hashes.items() if len({item[0] for item in values}) > 1]
     golden_leakage = []
-    golden_raw = data.get("goldenPath")
+    golden_raw = data.get("goldenPath") or data["workspaceConfig"].get("paths", {}).get("goldenTestSet")
     if golden_raw:
         golden = guard_path(data["workspaceRoot"], golden_raw)
-        golden_hashes = {sha256_file(item, 200 * 1024 * 1024) for item in golden.rglob("*") if item.is_file() and item.suffix.casefold() in IMAGE_EXTENSIONS}
-        golden_leakage = [{"sha256": digest, "dataset": values} for digest, values in hashes.items() if digest in golden_hashes]
+        if not golden.exists():
+            findings.append(issue("GOLDEN_CHECK_SKIPPED", "Configured Golden Test Set does not exist", severity="warning"))
+        else:
+            golden_hashes = {sha256_file(item, 200 * 1024 * 1024) for item in golden.rglob("*") if item.is_file() and item.suffix.casefold() in IMAGE_EXTENSIONS}
+            golden_leakage = [{"sha256": digest, "dataset": values} for digest, values in hashes.items() if digest in golden_hashes]
+    else:
+        findings.append(issue("GOLDEN_CHECK_SKIPPED", "No Golden Test Set is configured", severity="warning"))
     minimum = int(data["workspaceConfig"].get("minSamplesPerClass", 0))
     underrepresented = {classes[index]: class_counts[index] for index in range(len(classes)) if class_counts[index] < minimum}
     if missing_labels: findings.append(issue("MISSING_LABELS", f"{len(missing_labels)} images have no label"))

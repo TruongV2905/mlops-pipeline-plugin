@@ -397,7 +397,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: "stop_training",
     description:
-      "Stop the recorded Windows training process tree and confirm termination.",
+      "Stop an actively running training process tree; return NOOP without changing run state when training already finished.",
     script: "tools/train_yolo.py",
     action: "stop",
     inputSchema: object({}, []),

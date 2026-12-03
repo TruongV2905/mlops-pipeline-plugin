@@ -149,16 +149,14 @@ export function paginateArtifactPayload(
       hasMore: safeOffset + safeLimit < items.length,
     }
   }
-  const serialized = JSON.stringify(payload)
-  const charWindow = safeLimit * 200
-  const start = safeOffset * 200
-  const slice = serialized.slice(start, start + charWindow)
+  const entries = Object.entries(payload)
+  const slice = entries.slice(safeOffset, safeOffset + safeLimit)
   return {
     offset: safeOffset,
     limit: safeLimit,
-    totalItems: null,
-    page: slice,
-    hasMore: start + charWindow < serialized.length,
+    totalItems: entries.length,
+    page: { fields: Object.fromEntries(slice) },
+    hasMore: safeOffset + safeLimit < entries.length,
   }
 }
 

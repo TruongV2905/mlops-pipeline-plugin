@@ -66,3 +66,10 @@ flowchart LR
 - **Không giả approval trong code/prompt:** các action `dataset-version`, `start-training`, `retry-training`, `budget-increase` chỉ chấp nhận `approvalId` từ trusted CLI (`src/cli.ts` → `ApprovalGate`).
 - **Đổi code TypeScript (`src/*.ts`):** luôn chạy `npm.cmd run build` (tạo `dist/src/*.js`) rồi cập nhật/reload bản cài trong DSH; **đổi Python (`tools/*.py`, `scripts/health_check.py`)** có hiệu lực ngay ở lần gọi kế tiếp.
 - **Đọc payload lớn bị nén:** dùng `read_tool_artifact({ workspaceId, runId, artifactRef, offset, limit })` thay vì đòi in toàn bộ danh sách ảnh/kết quả.
+
+## 4. Windows + DSH sandbox
+
+- Core tự tạo `<workspace>/.runtime/{tmp,matplotlib,ultralytics}` và inject các biến temp/config cho mọi Python child; không cấu hình tay các path này trong `.env`.
+- Ultralytics label scan dùng pool serial trong sandbox để tránh lỗi named-pipe. Dataset cache train vẫn có thể nằm trong dataset; evaluation tắt cache writer để không mutate Golden Test Set.
+- `probe_hardware` phân biệt GPU vật lý với CUDA khả dụng trong PyTorch. `TORCH_CPU_ONLY` nghĩa là cần cài lại cặp `torch`/`torchvision` CUDA tương thích trước khi train GPU; `bootstrap_python_env(profile="full")` không được hiểu là cam kết CUDA đã sẵn sàng.
+- Luôn chạy `probe_hardware` trước approval training và chỉ dùng GPU khi `cudaAvailable: true`.

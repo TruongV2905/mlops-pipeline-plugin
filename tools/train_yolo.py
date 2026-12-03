@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from common import ToolError, emit, guard_path, run, sha256_file, utc_now
+from common import ToolError, configure_ultralytics_for_sandbox, emit, guard_path, run, sha256_file, utc_now
 
 ALLOWED_CONFIG = {"modelPath", "imgsz", "batch", "epochs", "workers", "device", "patience", "seed"}
 
@@ -28,6 +28,7 @@ def start(request, data):
         from ultralytics import YOLO
     except ImportError as exc:
         raise ToolError("DEPENDENCY_MISSING", "ultralytics is required for training") from exc
+    configure_ultralytics_for_sandbox()
     dataset = guard_path(data["workspaceRoot"], data["datasetPath"])
     golden = guard_path(data["workspaceRoot"], data["workspaceConfig"]["paths"]["goldenTestSet"])
     try:
@@ -47,15 +48,15 @@ def start(request, data):
     pid_file = run_dir / "training-process.json"
     log_file = run_dir / "training-stderr.log"
     pid_file.write_text(json.dumps({"pid": os.getpid(), "runId": request["runId"], "startedAt": utc_now(), "status": "RUNNING"}), encoding="utf-8")
-    model = YOLO(str(model_path))
-
-    def progress(trainer):
-        epoch = int(getattr(trainer, "epoch", 0)) + 1
-        metrics = serializable_metrics(getattr(trainer, "metrics", {}) or {})
-        emit(request, "STAGE_PROGRESS", {"stage": "TRAINING", "epoch": epoch, "totalEpochs": config["epochs"], "metrics": metrics})
-
-    model.add_callback("on_train_epoch_end", progress)
     try:
+        model = YOLO(str(model_path))
+
+        def progress(trainer):
+            epoch = int(getattr(trainer, "epoch", 0)) + 1
+            metrics = serializable_metrics(getattr(trainer, "metrics", {}) or {})
+            emit(request, "STAGE_PROGRESS", {"stage": "TRAINING", "epoch": epoch, "totalEpochs": config["epochs"], "metrics": metrics})
+
+        model.add_callback("on_train_epoch_end", progress)
         with log_file.open("a", encoding="utf-8") as log:
             tee = Tee(sys.stderr, log)
             with contextlib.redirect_stdout(tee), contextlib.redirect_stderr(tee):
@@ -66,13 +67,20 @@ def start(request, data):
             raise ToolError("CHECKPOINT_MISSING", "Training completed without a valid best.pt")
         pid_file.write_text(json.dumps({"pid": os.getpid(), "runId": request["runId"], "finishedAt": utc_now(), "status": "COMPLETED"}), encoding="utf-8")
         return {"source": "ultralytics-local", "status": "COMPLETED", "attempt": data["attempt"], "candidatePath": str(candidate), "candidateSha256": sha256_file(candidate), "saveDir": str(save_dir), "metrics": serializable_metrics(getattr(results, "results_dict", {}) or {})}
-    except ToolError:
+    except ToolError as exc:
+        pid_file.write_text(json.dumps({"pid": os.getpid(), "runId": request["runId"], "finishedAt": utc_now(), "status": "FAILED", "errorCode": exc.code}), encoding="utf-8")
         raise
-    except RuntimeError as exc:
+    except Exception as exc:
         message = str(exc)
         pid_file.write_text(json.dumps({"pid": os.getpid(), "runId": request["runId"], "finishedAt": utc_now(), "status": "FAILED"}), encoding="utf-8")
         if "out of memory" in message.casefold() and "cuda" in message.casefold():
             raise ToolError("CUDA_OOM", "CUDA out of memory during training", {"attempt": data["attempt"]}) from exc
+        if "no usable temporary directory" in message.casefold():
+            raise ToolError("TEMP_DIR_MISSING", "No writable temporary directory is available for training") from exc
+        if "torchvision::nms" in message.casefold() or ("nms" in message.casefold() and "cuda" in message.casefold()):
+            raise ToolError("NMS_CUDA_MISMATCH", "Torch and torchvision CUDA builds are incompatible", {"error": message}) from exc
+        if "_winapi" in message.casefold() or "named pipe" in message.casefold():
+            raise ToolError("SANDBOX_DATASET_SCAN_FAILED", "Dataset label scan was blocked by the Windows sandbox", {"error": message}) from exc
         raise ToolError("TRAINING_FAILED", "Ultralytics training failed", {"error": message}) from exc
 
 
@@ -87,6 +95,11 @@ def stop(request, data):
     else: pid_file = run_dir / "training-process.json"
     if not pid_file.is_file(): raise ToolError("TRAINING_PROCESS_NOT_FOUND", "No training process record exists")
     record = json.loads(pid_file.read_text(encoding="utf-8")); pid = int(record["pid"])
+    if record.get("status") != "RUNNING":
+        return {"source": "training-process-record", "status": "NOOP", "reason": "TRAINING_ALREADY_FINISHED", "pid": pid, "confirmedStopped": False}
+    if not process_alive(pid):
+        record.update({"status": "FINISHED", "finishedAt": utc_now()}); pid_file.write_text(json.dumps(record), encoding="utf-8")
+        return {"source": "training-process-record", "status": "NOOP", "reason": "TRAINING_PROCESS_NOT_RUNNING", "pid": pid, "confirmedStopped": False}
     if os.name == "nt":
         completed = subprocess.run(["taskkill.exe", "/pid", str(pid), "/T", "/F"], capture_output=True, text=True, shell=False, timeout=20)
         if completed.returncode != 0 and process_alive(pid): raise ToolError("CANCEL_FAILED", "taskkill did not stop the training process")

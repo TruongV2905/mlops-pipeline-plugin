@@ -281,6 +281,7 @@ export async function listDiscoveredWorkspaces(workspaceRoot: string): Promise<D
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'node_modules') continue
     const wsPath = path.join(registry.root, entry.name)
+    if (!existsSync(path.join(wsPath, 'config.yaml')) || !existsSync(path.join(wsPath, 'AGENTS.md'))) continue
     const envPath = path.join(wsPath, '.env')
     const hasEnvFile = existsSync(envPath)
     let envValues: Record<string, string> = {}

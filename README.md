@@ -5,7 +5,7 @@ Plugin MLOps dùng chung cho nhiều workspace, gồm core TypeScript, tool th�
 ## Trạng thái triển khai
 
 - Core độc lập: hoàn chỉnh và đã kiểm thử trên Windows/Node.js 22.19.0.
-- Python tools: đã triển khai logic thật; smoke Core-to-Python đã pass với Python 3.12.9. Training/cloud vẫn là `NOT_RUN` khi chưa có dataset, weights hoặc credentials thật.
+- Python tools: đã triển khai logic thật; smoke Core-to-Python đã pass với Python 3.12.9. `PLUGIN-E2E-FIXES.md` ghi nhận một run YOLO thật đã đi tới `COMPLETED`; mỗi checkout/môi trường vẫn phải chạy lại E2E trước khi phát hành vì GPU, dataset và credentials không nằm trong repo.
 - DeepSeek Harness: adapter dùng contract chính thức `apply(ctx)`, `inject = ['tools']`, `ctx.tools.register()` và Cordis Config schema. Bundle mới vẫn cần được cài lại và kiểm tra trên DSH Desktop thực tế, vì vậy trạng thái là `CORE_READY_DSH_RUNTIME_UNVERIFIED`, không phải integration done.
 - Drive/Gemini/Roboflow: gọi SDK thật và chỉ chạy khi có credentials/config. Annotation completeness của Roboflow cần evidence JSON có checksum nếu SDK không cung cấp bằng chứng đủ mạnh.
 
@@ -87,6 +87,8 @@ npm.cmd run cli -- init-workspace `
 Hai template mẫu không chứa dữ liệu thật nằm ở `examples/workspaces/` (`ganoderma-v1` là workspace demo nấm linh chi; `defect-demo` là template placeholder). Khi dùng template thủ công, copy cả thư mục vào root đã chọn, tạo các thư mục runtime ở trên và sửa config.
 
 Cloud config đặt Drive folder ID và Roboflow workspace/project ID trong `config.yaml`; secret không được đặt tại đó. Local mode dùng folder/dataset đã gán nhãn. Offline triage chỉ được ghi `source=local_rule` hoặc `manual`, không giả là Gemini.
+
+Mỗi Python tool tự nhận `TEMP`/`TMP`/`TMPDIR`, `MPLCONFIGDIR` và `YOLO_CONFIG_DIR` trỏ vào `<workspace>/.runtime/`; không cần thêm các biến này vào `.env`. Label scan của Ultralytics chạy serial trong host sandbox để tránh lỗi Windows named-pipe. Evaluation không ghi `*.cache` vào Golden Test Set và checksum Golden bỏ qua cache sinh bởi SDK cũ.
 
 ## Build và kiểm thử
 
@@ -171,6 +173,8 @@ Catalog/schema runtime xuất bởi `core.registry.list()` và định nghĩa �
 3. Cấp approval `start-training` cho exact input gồm `datasetPath`, config và `attempt: 0`. `config.modelPath` phải là weights local trong workspace.
 4. Trainer chạy; CUDA OOM có thể gọi `propose_heal_config`, sau đó cấp approval `retry-training` mới cho input đã đổi. Tối đa hai retry.
 5. Evaluator chạy baseline và candidate trên cùng golden checksum, compare và generate report. Production không đổi.
+
+`stop_training` chỉ chuyển run sang `CANCELLED` khi xác nhận đã dừng một process đang chạy. Nếu training đã kết thúc, tool trả `NOOP` và giữ nguyên stage. Lỗi môi trường có thể phục hồi (`TEMP_DIR_MISSING`, dependency/CUDA-NMS mismatch, sandbox label scan, spawn/timeout) đưa run về `WAITING_TRAIN_APPROVAL` và yêu cầu approval mới thay vì biến run thành terminal `FAILED`.
 
 Nếu host restart trong lúc state là `TRAINING/ACTIVE`, `recoverWorkspace()` đổi status thành `RECOVERY_REQUIRED`; không tự chạy lại.
 

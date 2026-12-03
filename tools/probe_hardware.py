@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 
 from common import ToolError, run
 
@@ -14,8 +15,12 @@ def probe(_request, data):
     ram_mb = round(psutil.virtual_memory().total / 1024 / 1024)
     gpu = []
     cuda_available = False
+    torch_installed = False
+    torch_cuda_build = None
     try:
         import torch
+        torch_installed = True
+        torch_cuda_build = getattr(torch.version, "cuda", None)
         cuda_available = torch.cuda.is_available()
         if cuda_available:
             for index in range(torch.cuda.device_count()):
@@ -23,18 +28,47 @@ def probe(_request, data):
                 gpu.append({"index": index, "name": props.name, "vramMb": round(props.total_memory / 1024 / 1024)})
     except ImportError:
         pass
+    physical_nvidia = detect_nvidia_gpus()
     limits = data["workspaceConfig"]["training"]
     if gpu:
         vram = max(item["vramMb"] for item in gpu)
         batch = min(16 if vram >= 8192 else 8, int(limits["maxBatch"]))
         policy = {"device": gpu[0]["index"], "model": "yolo11n.pt", "imgsz": min(640, int(limits["maxImageSize"])), "batch": batch, "epochs": min(5, int(limits["maxEpochs"])), "workers": 0}
         status = "GPU_AVAILABLE"
+    elif physical_nvidia and not cuda_available:
+        policy = None
+        status = "TORCH_CPU_ONLY"
     elif limits.get("allowCpu"):
         policy = {"device": "cpu", "model": "yolo11n.pt", "imgsz": min(640, int(limits["maxImageSize"])), "batch": min(2, int(limits["maxBatch"])), "epochs": min(5, int(limits["maxEpochs"])), "workers": 0, "requiresApproval": True}
         status = "CPU_ONLY_APPROVAL_REQUIRED"
     else:
         policy = None; status = "NO_GPU_CPU_DISALLOWED"
-    return {"source": "local-hardware-probe", "cpu": cpu, "ramMb": ram_mb, "cudaAvailable": cuda_available, "gpus": gpu, "status": status, "proposedConfig": policy}
+    warnings = []
+    if physical_nvidia and not cuda_available:
+        warnings.append("TORCH_CPU_ONLY_OR_CUDA_UNAVAILABLE")
+    return {"source": "local-hardware-probe", "cpu": cpu, "ramMb": ram_mb, "cudaAvailable": cuda_available, "torchInstalled": torch_installed, "torchCudaBuild": torch_cuda_build, "gpus": gpu, "physicalNvidiaGpus": physical_nvidia, "status": status, "warnings": warnings, "proposedConfig": policy}
+
+
+def detect_nvidia_gpus():
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, shell=False, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if result.returncode != 0:
+        return []
+    output = []
+    for line in result.stdout.splitlines():
+        parts = [item.strip() for item in line.split(",", 2)]
+        if len(parts) != 3:
+            continue
+        try:
+            output.append({"index": int(parts[0]), "name": parts[1], "vramMb": int(parts[2])})
+        except ValueError:
+            continue
+    return output
 
 
 if __name__ == "__main__":

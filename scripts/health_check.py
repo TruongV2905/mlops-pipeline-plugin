@@ -28,6 +28,20 @@ for name in MODULES:
         report["modules"][name] = importlib.util.find_spec(name) is not None
     except (ImportError, ModuleNotFoundError):
         report["modules"][name] = False
+report["torch"] = {"installed": False, "cudaBuild": None, "cudaAvailable": False}
+if args.profile == "full" and importlib.util.find_spec("torch") is not None:
+    try:
+        import torch
+        report["torch"] = {
+            "installed": True,
+            "cudaBuild": getattr(torch.version, "cuda", None),
+            "cudaAvailable": bool(torch.cuda.is_available()),
+        }
+    except Exception as exc:
+        report["torch"]["loadError"] = type(exc).__name__
 required = ("PIL", "psutil", "yaml") if args.profile == "core" else ("PIL", "ultralytics", "psutil", "yaml")
 report["localReady"] = report["supportedPython"] and all(report["modules"][name] for name in required)
+report["warnings"] = []
+if args.profile == "full" and report["torch"]["installed"] and not report["torch"]["cudaBuild"]:
+    report["warnings"].append("cpu_torch_detected")
 print(json.dumps(report, indent=2))

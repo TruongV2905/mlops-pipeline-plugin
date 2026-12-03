@@ -115,7 +115,7 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
     core = await initCoreForRoot(activeWorkspaceRoot, activeRoleMode)
   }
 
-  const toolDisposers: Array<() => void> = []
+  const toolDisposers = new Map<string, () => void>()
   const auxDisposers: Array<() => void> = []
   let activeSystemPromptService: DshSystemPromptService | undefined
   let systemPromptSectionDisposer: (() => void) | undefined
@@ -165,7 +165,8 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
   }
 
   const disposeRoleTools = () => {
-    for (const dispose of toolDisposers.splice(0)) dispose()
+    for (const dispose of toolDisposers.values()) dispose()
+    toolDisposers.clear()
   }
 
   const switchRoleMode = async (nextRole: RuntimeRoleMode) => {
@@ -190,12 +191,19 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
   }
 
   const registerToolsForMode = (mode: RuntimeRoleMode): string[] => {
-    disposeRoleTools()
     const definitions = core ? core.registry.list() : TOOL_DEFINITIONS.map((item) => structuredClone(item))
+    const desired = new Set(definitions.filter((definition) => mode === 'all' || definition.allowedAgents.includes(mode)).map((definition) => definition.name))
+    for (const [name, dispose] of toolDisposers) {
+      if (desired.has(name)) continue
+      dispose()
+      toolDisposers.delete(name)
+    }
     const registeredNames: string[] = []
 
     for (const definition of definitions) {
       if (mode !== 'all' && !definition.allowedAgents.includes(mode)) continue
+      registeredNames.push(definition.name)
+      if (toolDisposers.has(definition.name)) continue
       const isBootstrap = definition.scope === 'bootstrap'
       const parameters: JsonSchema = isBootstrap
         ? definition.inputSchema
@@ -213,7 +221,7 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
 
       const effectiveAgent: AgentId = mode === 'all' ? definition.allowedAgents[0]! : mode
 
-      toolDisposers.push(ctx.tools.register({
+      toolDisposers.set(definition.name, ctx.tools.register({
         name: definition.name,
         description: definition.description,
         parameters,
@@ -366,7 +374,6 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
           return result.terminal.data
         },
       }))
-      registeredNames.push(definition.name)
     }
 
     return registeredNames
