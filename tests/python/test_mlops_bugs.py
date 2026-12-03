@@ -16,7 +16,7 @@ from evaluate_model import checksum_tree, validate_eval_config  # noqa: E402
 from drive_manager import download_batch, upload_batch  # noqa: E402
 from generate_report import generate  # noqa: E402
 from process_images import process as process_image  # noqa: E402
-from roboflow_manager import export_yolo, generate_version, normalize_data_yaml, normalize_version_id, upload as roboflow_upload  # noqa: E402
+from roboflow_manager import export_yolo, normalize_data_yaml, normalize_version_id, resolve_latest_version_id, upload as roboflow_upload  # noqa: E402
 from train_yolo import propose_heal, stop  # noqa: E402
 from vision_triage import triage  # noqa: E402
 
@@ -316,28 +316,10 @@ class ExportTests(unittest.TestCase):
             self.assertTrue((destination / "data.yaml").is_file())
             self.assertEqual(Path(result["dataYaml"]), destination / "data.yaml")
 
-    def test_generate_version_reads_mapping_response_id(self):
+    def test_export_yolo_resolves_latest_version_and_auto_splits_missing_val(self):
         with tempfile.TemporaryDirectory() as temp:
             workspace = Path(temp)
-            evidence = workspace / "evidence.json"
-            evidence.write_text('{"batchId":"b1","expectedRemoteIds":["img1"],"images":[{"remoteImageId":"img1","annotated":true}]}', encoding="utf-8")
-
-            class Project:
-                def generate_version(self, _settings):
-                    return {"version": 7}
-
-            result = generate_version(Project(), {
-                "workspaceRoot": str(workspace), "evidencePath": "evidence.json",
-                "batchId": "b1", "settings": {"augmentation": {}, "preprocessing": {}},
-            })
-            self.assertEqual(result["versionId"], "7")
-
-    def test_generate_version_populates_default_settings_and_export_auto_splits_missing_val(self):
-        with tempfile.TemporaryDirectory() as temp:
-            workspace = Path(temp)
-            evidence = workspace / "evidence.json"
-            evidence.write_text('{"batchId":"b1","expectedRemoteIds":["img1"],"images":[{"remoteImageId":"img1","annotated":true}]}', encoding="utf-8")
-            captured = {}
+            requested = []
 
             class Version:
                 def download(self, _fmt, location, overwrite=False):
@@ -351,27 +333,24 @@ class ExportTests(unittest.TestCase):
                     return type("Dataset", (), {"location": str(loc)})()
 
             class Project:
-                def generate_version(self, settings):
-                    captured["settings"] = settings
-                    return {"version": 9}
+                def versions(self):
+                    return [
+                        type("V", (), {"id": "ws/proj/2", "version": 2})(),
+                        {"id": "ws/proj/9", "version": "9"},
+                        type("V", (), {"id": "ws/proj/5", "version": 5})(),
+                    ]
 
-                def version(self, _value):
+                def version(self, value):
+                    requested.append(value)
                     return Version()
 
-            ver_res = generate_version(Project(), {
-                "workspaceRoot": str(workspace), "evidencePath": "evidence.json",
-                "batchId": "b1", "settings": {},
-            })
-            self.assertEqual(ver_res["versionId"], "9")
-            self.assertEqual(captured["settings"]["preprocessing"]["auto-orient"], True)
-            self.assertEqual(captured["settings"]["preprocessing"]["resize"]["width"], 640)
-            self.assertEqual(captured["settings"]["augmentation"], {})
-
+            self.assertEqual(resolve_latest_version_id(Project()), (9, "9"))
             exp_res = export_yolo(Project(), {
                 "workspaceRoot": str(workspace),
-                "destination": "datasets/v9",
-                "versionId": "9",
             })
+            self.assertEqual(requested, [9])
+            self.assertEqual(exp_res["versionId"], "9")
+            self.assertTrue(exp_res["resolvedLatest"])
             self.assertTrue(exp_res["autoSplitValFromTrain"])
             self.assertEqual(exp_res["splitCounts"], {"train": 4, "val": 1})
             dest = workspace / "datasets" / "v9"

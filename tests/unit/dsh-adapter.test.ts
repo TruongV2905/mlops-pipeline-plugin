@@ -351,3 +351,26 @@ test('DSH adapter uses ctx.inject for commands and systemPrompt without direct p
     core.close()
   }
 })
+
+test('catalog removes verify_batch/generate_version/drive_upload, exposes latest export_yolo + audit_dataset to trainer-agent, and supports eval_golden_set both mode', () => {
+  const names = new Set(TOOL_DEFINITIONS.map((item) => item.name))
+  assert.equal(names.has('verify_batch'), false)
+  assert.equal(names.has('generate_version'), false)
+  assert.equal(names.has('drive_upload'), false)
+
+  const exportTool = TOOL_DEFINITIONS.find((item) => item.name === 'export_yolo')
+  assert.ok(exportTool)
+  assert.deepEqual(exportTool.allowedAgents, ['data-agent', 'trainer-agent'])
+  assert.deepEqual(exportTool.inputSchema.required ?? [], [])
+
+  const auditTool = TOOL_DEFINITIONS.find((item) => item.name === 'audit_dataset')
+  assert.ok(auditTool)
+  assert.deepEqual(auditTool.allowedAgents, ['data-agent', 'trainer-agent'])
+
+  const evalTool = TOOL_DEFINITIONS.find((item) => item.name === 'eval_golden_set')
+  assert.ok(evalTool)
+  assert.deepEqual(evalTool.inputSchema.properties?.modelRole?.enum, ['baseline', 'candidate', 'both'])
+  assert.equal(evalTool.inputSchema.required?.includes('goldenChecksum'), false)
+  assert.ok(evalTool.pathFields?.includes('baselineModelPath'))
+  assert.ok(evalTool.pathFields?.includes('candidateModelPath'))
+})

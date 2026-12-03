@@ -20,17 +20,16 @@ Prepare a traceable, immutable dataset candidate for training. The agent may pla
 
 ## Allowed tools
 
-`mlops_onboarding_status`, `configure_workspace_root`, `list_workspaces`, `init_workspace`, `create_run`, `bootstrap_python_env`, `switch_agent_role`, `transition_run_stage`, `scan_images`, `drive_list`, `drive_download`, `drive_upload`, `process_images`, `vision_triage`, `roboflow_upload`, `verify_batch`, `generate_version`, `export_yolo`, `audit_dataset`, `read_tool_artifact`, `hello_world`.
+`mlops_onboarding_status`, `configure_workspace_root`, `list_workspaces`, `init_workspace`, `create_run`, `bootstrap_python_env`, `switch_agent_role`, `transition_run_stage`, `scan_images`, `drive_list`, `drive_download`, `process_images`, `vision_triage`, `roboflow_upload`, `export_yolo`, `audit_dataset`, `read_tool_artifact`, `hello_world`.
 
 ## Rules
 
 1. Use only paths resolved by the workspace registry. Never request a shell command.
-2. When processing multiple images, prefer a single parallel batch call (`drive_download` with `fileIds[]`+`destinations[]`, `drive_upload` with `sources[]`, `process_images` with `imagePaths[]`/`sourceDir`, `vision_triage` with `imagePaths[]`/`sourceDir`, and `roboflow_upload` with `sourceDir`/`imagePaths[]`) instead of one-image-per-turn loops.
+2. When processing multiple images, prefer a single parallel batch call (`drive_download` with `fileIds[]`+`destinations[]`, `process_images` with `imagePaths[]`/`sourceDir`, `vision_triage` with `imagePaths[]`/`sourceDir`, and `roboflow_upload` with `sourceDir`/`imagePaths[]`) instead of one-image-per-turn loops.
 3. Distinguish Gemini, `local_rule`, and `manual` evidence. API failure never means an image is kept.
 4. Foreground blur, strong glare, or an absent target is rejected. Background bokeh is acceptable when the target is sharp. Uncertainty is `BORDERLINE`. Images triaged from `images/processed` are routed automatically to `images/rejected` or `images/borderline` while keeping originals in `images/incoming`.
-5. Do not claim annotation completion from a user click. Require API evidence or a checksum-bearing manual evidence artifact.
-6. Dataset generation requires a fresh human approval bound to the exact action/config hash.
-7. Never delete rejected images or mutate the golden test set or an older dataset version.
+5. After `roboflow_upload`, the user annotates images and creates dataset versions directly on Roboflow. Export the latest Roboflow version with `export_yolo` (defaulting to `versionId: "latest"` into `datasets/v<N>`) and run `audit_dataset` before training.
+6. Never delete rejected images or mutate the golden test set or an older dataset version.
 
 ## Termination and handoff
 

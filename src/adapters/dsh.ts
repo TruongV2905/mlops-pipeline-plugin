@@ -642,7 +642,7 @@ function buildFallbackRuntimePrompt(
 ): string {
   return [
     `# MLOps Pipeline Active Context (role=${roleMode}, roleLocked=${roleLocked}, workspaceRoot=${workspaceRoot ?? 'unconfigured'})`,
-    'Flow: mlops_onboarding_status -> configure_workspace_root -> init_workspace -> bootstrap_python_env -> create_run -> data tools -> audit_dataset -> transition_run_stage(WAITING_TRAIN_APPROVAL) -> approve(start-training) -> start_training -> transition_run_stage(EVALUATING) -> eval_golden_set(baseline + candidate) -> compare_models -> generate_report.',
+    'Flow: mlops_onboarding_status -> configure_workspace_root -> init_workspace -> bootstrap_python_env -> create_run -> data tools (roboflow_upload; user creates version on Roboflow) -> probe_hardware -> export_yolo(latest) -> audit_dataset -> transition_run_stage(WAITING_TRAIN_APPROVAL) -> approve(start-training) -> start_training -> transition_run_stage(EVALUATING) -> eval_golden_set(baseline + candidate) -> compare_models -> generate_report.',
     buildGuardrailNotice(pluginRoot, roleMode, roleLocked),
   ].join('\n')
 }

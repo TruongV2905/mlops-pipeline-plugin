@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import shutil
 import sys
 import threading
@@ -20,14 +19,10 @@ MAX_BATCH_ITEMS = 512
 
 def dispatch(_request, data):
     action = data["action"]
-    if action == "verify_batch":
-        return verify_batch(data)
     with contextlib.redirect_stdout(sys.stderr):
         if action == "upload":
             return upload(None, data)
         project = get_project(data)
-        if action == "generate_version":
-            return generate_version(project, data)
         if action == "export_yolo":
             return export_yolo(project, data)
     raise ToolError("UNKNOWN_ACTION", f"Unsupported Roboflow action {action}")
@@ -156,86 +151,19 @@ def parse_concurrency(value) -> int:
     return value
 
 
-def verify_batch(data):
-    remote_ids = set(data["remoteIds"])
-    evidence_path = data.get("evidencePath")
-    if not evidence_path:
-        return {
-            "verified": False, "source": "manual", "batchId": data["batchId"], "annotated": 0,
-            "unannotated": len(remote_ids), "missingIds": sorted(remote_ids),
-            "reason": "The verified SDK surface does not expose annotation completeness; provide a signed/exported evidence JSON file",
-        }
-    evidence = guard_path(data["workspaceRoot"], evidence_path)
-    try:
-        document = json.loads(evidence.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ToolError("INVALID_VERIFICATION_EVIDENCE", "Evidence file is not valid JSON") from exc
-    if document.get("batchId") != data["batchId"] or not isinstance(document.get("images"), list):
-        raise ToolError("INVALID_VERIFICATION_EVIDENCE", "Evidence batchId/images are invalid")
-    statuses = {str(item.get("remoteImageId")): item.get("annotated") is True for item in document["images"] if isinstance(item, dict)}
-    missing = sorted(remote_ids - statuses.keys())
-    annotated = sorted(item for item in remote_ids if statuses.get(item) is True)
-    unannotated = sorted(item for item in remote_ids if item in statuses and not statuses[item])
-    verified = not missing and not unannotated and len(annotated) == len(remote_ids)
-    return {
-        "verified": verified, "source": "manual_evidence", "batchId": data["batchId"], "annotated": len(annotated),
-        "unannotated": len(unannotated), "missingIds": missing, "evidencePath": str(evidence), "evidenceSha256": sha256_file(evidence),
-    }
-
-
-def generate_version(project, data):
-    evidence = guard_path(data["workspaceRoot"], data["evidencePath"])
-    try:
-        document = json.loads(evidence.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ToolError("INVALID_VERIFICATION_EVIDENCE", "Evidence file is not valid JSON") from exc
-    if document.get("batchId") != data["batchId"] or not isinstance(document.get("expectedRemoteIds"), list) or not isinstance(document.get("images"), list):
-        raise ToolError("INVALID_VERIFICATION_EVIDENCE", "Evidence requires batchId, expectedRemoteIds, and images")
-    expected = {str(item) for item in document["expectedRemoteIds"]}
-    statuses = {str(item.get("remoteImageId")): item.get("annotated") is True for item in document["images"] if isinstance(item, dict)}
-    if not expected or set(statuses) != expected or not all(statuses.values()):
-        raise ToolError("BATCH_NOT_VERIFIED", "Every expected remote image must have explicit annotated=true evidence")
-    settings = normalize_version_settings(data.get("settings"))
-    try:
-        version = project.generate_version(settings)
-    except Exception as exc:
-        raise ToolError("ROBOFLOW_VERSION_FAILED", "Roboflow dataset version generation failed", {"error": str(exc)}) from exc
-    if isinstance(version, (int, str)) and not isinstance(version, bool):
-        version_id = str(version).strip()
-    elif isinstance(version, dict):
-        version_id = version.get("version") or version.get("id") or _remote_id(version)
-    else:
-        version_id = getattr(version, "version", None) or getattr(version, "id", None) or _remote_id(version)
-    if not version_id or str(version_id).casefold() == "none":
-        raise ToolError("ROBOFLOW_VERSION_ID_MISSING", "Roboflow created a version but did not return a usable version ID")
-    return {
-        "source": "roboflow-python-sdk", "versionId": str(version_id), "batchId": data["batchId"],
-        "appliedSettings": settings,
-        "evidenceSha256": sha256_file(evidence), "previousDataRetention": "SDK_PROJECT_VERSION_SEMANTICS_NOT_COUNT_VERIFIED",
-    }
-
-
-def normalize_version_settings(raw_settings) -> dict:
-    settings = dict(raw_settings) if isinstance(raw_settings, dict) else {}
-    if settings.get("preprocessing") is None:
-        settings["preprocessing"] = {
-            "auto-orient": True,
-            "resize": {"width": 640, "height": 640, "format": "Stretch to"},
-        }
-    if settings.get("augmentation") is None:
-        settings["augmentation"] = {}
-    return settings
-
-
 def export_yolo(project, data):
-    version_value, canonical_version_id = normalize_version_id(
-        data["versionId"],
-        ((data.get("workspaceConfig") or {}).get("roboflow") or {}).get("projectId"),
-    )
-    destination = guard_path(data["workspaceRoot"], data["destination"], mutation=True)
+    configured_project_id = ((data.get("workspaceConfig") or {}).get("roboflow") or {}).get("projectId")
+    raw_version = data.get("versionId")
+    resolved_latest = raw_version is None or not str(raw_version).strip() or str(raw_version).strip().casefold() == "latest"
+    if resolved_latest:
+        version_value, canonical_version_id = resolve_latest_version_id(project, configured_project_id)
+    else:
+        version_value, canonical_version_id = normalize_version_id(raw_version, configured_project_id)
+    raw_destination = data.get("destination") or f"datasets/v{canonical_version_id}"
+    destination = guard_path(data["workspaceRoot"], raw_destination, mutation=True)
     if destination.exists():
         if not destination.is_dir() or any(destination.iterdir()):
-            raise ToolError("VERSION_IMMUTABLE", "Export destination already exists and is not empty")
+            raise ToolError("VERSION_IMMUTABLE", f"Export destination {raw_destination} already exists and is not empty")
         destination.rmdir()
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.partial")
@@ -253,9 +181,39 @@ def export_yolo(project, data):
     final_yaml = destination / yaml_path.relative_to(staging)
     return {
         "source": "roboflow-python-sdk", "versionId": canonical_version_id,
+        "resolvedLatest": resolved_latest,
         "exportPath": str(destination), "dataYaml": str(final_yaml), "datasetLocation": str(destination),
         **split_info,
     }
+
+
+def resolve_latest_version_id(project, configured_project_id=None):
+    try:
+        versions = project.versions()
+    except Exception as exc:
+        raise ToolError("ROBOFLOW_VERSIONS_FAILED", "Failed to list Roboflow dataset versions", {"error": str(exc)}) from exc
+    candidates: list[int] = []
+    for item in versions or []:
+        raw_value = None
+        if isinstance(item, (int, str)) and not isinstance(item, bool):
+            raw_value = str(item)
+        elif isinstance(item, dict):
+            raw_value = item.get("version") or item.get("id")
+        else:
+            raw_value = getattr(item, "version", None) or getattr(item, "id", None)
+        if raw_value is None:
+            continue
+        text = str(raw_value).strip().strip("/")
+        tail = text.split("/")[-1]
+        if tail.isdigit() and int(tail) >= 1:
+            candidates.append(int(tail))
+    if not candidates:
+        raise ToolError(
+            "ROBOFLOW_NO_VERSIONS",
+            "No dataset versions exist on Roboflow yet; create a dataset version on Roboflow before exporting",
+        )
+    latest = max(candidates)
+    return normalize_version_id(str(latest), configured_project_id)
 
 
 def normalize_version_id(raw_version_id, configured_project_id=None):

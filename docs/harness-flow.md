@@ -22,8 +22,8 @@ Tài liệu tóm tắt ngắn gọn để bất kỳ harness / AI agent nào đ�
 
 ```mermaid
 flowchart LR
-    A["1. Onboarding<br/>mlops_onboarding_status → configure_workspace_root → init_workspace → bootstrap_python_env → create_run"] --> B["2. Data Agent<br/>scan_images → process_images → vision_triage → roboflow/verify → generate_version/export_yolo → audit_dataset"]
-    B -->|"audit_dataset.passed == true"| C["3. Trainer Agent<br/>switch_agent_role(trainer-agent/all) → probe_hardware → approve(start-training) → start_training"]
+    A["1. Onboarding<br/>mlops_onboarding_status → configure_workspace_root → init_workspace → bootstrap_python_env → create_run"] --> B["2. Data Agent<br/>scan_images → process_images → vision_triage → roboflow_upload (user tạo version trên Roboflow)"]
+    B --> C["3. Trainer Agent<br/>switch_agent_role(trainer-agent/all) → probe_hardware → export_yolo(latest) → audit_dataset → approve(start-training) → start_training"]
     C -->|"CUDA_OOM & attempts < 2"| C2["Self-Heal<br/>read_stderr → propose_heal_config → approve(retry-training) → start_training"]
     C2 --> C
     C -->|"best.pt valid"| D["4. Evaluator Agent<br/>switch_agent_role(evaluator-agent/all) → eval_golden_set(baseline + candidate) → compare_models → generate_report"]
@@ -40,12 +40,13 @@ flowchart LR
 
 ### Bước 2 — Data (`data-agent`, hoặc `all`)
 - Local mode: `scan_images` → `process_images` (dùng batch `imagePaths[]` hoặc `sourceDir` khi nhiều ảnh) → `vision_triage` (`provider: "auto" | "local_rule" | "manual" | "gemini"`, hỗ trợ batch `sourceDir: "images/processed"`/`imagePaths[]`; ảnh `REJECTED` tự chuyển sang `images/rejected/`, `BORDERLINE` sang `images/borderline/`) → chuẩn bị YOLO dataset → `audit_dataset`.
-- Cloud mode bổ sung: `drive_list` / `drive_download` (`fileIds[]` + `destinations[]` chạy song song) → `roboflow_upload` (`sourceDir: "images/processed"` hoặc `imagePaths[]`, chạy song song) → `verify_batch` → xin CLI `approve --action dataset-version` → `generate_version` → `export_yolo` → `audit_dataset`. Khi có nhiều ảnh, luôn gọi một lần dạng batch thay vì lặp từng ảnh mỗi lượt chat.
+- Cloud mode bổ sung: `drive_list` / `drive_download` (`fileIds[]` + `destinations[]` chạy song song) → `roboflow_upload` (`sourceDir: "images/processed"` hoặc `imagePaths[]`, chạy song song). Người dùng tự gán nhãn và tự tạo dataset version trên giao diện Roboflow; bước tiếp theo chuyển thẳng sang Training (`probe_hardware` → `export_yolo` tự lấy version mới nhất về `datasets/v<N>` → `audit_dataset`). Khi có nhiều ảnh, luôn gọi một lần dạng batch thay vì lặp từng ảnh mỗi lượt chat.
 - **Gate bắt buộc:** `audit_dataset` phải trả `passed: true` và được lưu vào SQLite trước khi chuyển sang `WAITING_TRAIN_APPROVAL` và trước khi `start_training` được phép chạy.
 
 ### Bước 3 — Training (`trainer-agent`, hoặc `all`)
 - Nếu đang ở `data-agent` và `lockAgentRole` không bật: gọi `switch_agent_role({ role: "trainer-agent" })` (hoặc `/mlops-role trainer-agent` trong DSH UI, hoặc dùng `runtimeAgentRole: "all"` ngay từ đầu) để không phải restart DSH.
 - `probe_hardware()` → kiểm tra GPU/VRAM/CPU.
+- Trong cloud mode: gọi `export_yolo({})` (mặc định `versionId: "latest"`, tự lưu vào `datasets/v<N>`) để tải dataset version mới nhất người dùng vừa tạo trên Roboflow → gọi `audit_dataset({ datasetPath })`.
 - Người có quyền cấp approval một lần từ trusted CLI: `approve --action start-training --config-file ...` (hash khớp tuyệt đối với `input` gửi vào `start_training`).
 - `start_training({ workspaceId, runId, approvalId, datasetPath, config, attempt })`.
 - Nếu `CUDA_OOM` và `attempts < 2`: `read_stderr` → `propose_heal_config` → xin approval mới `--action retry-training` → gọi lại `start_training`.
@@ -53,9 +54,7 @@ flowchart LR
 
 ### Bước 4 — Evaluation & So sánh model (`evaluator-agent`, hoặc `all`)
 - Nếu đang ở role khác: gọi `switch_agent_role({ role: "evaluator-agent" })` (hoặc `/mlops-role evaluator-agent`).
-- Chạy `eval_golden_set` **2 lần** trên cùng `goldenDataYaml` & `goldenChecksum`:
-  1. `modelRole: "baseline"` (model production/cũ).
-  2. `modelRole: "candidate"` (model `best.pt` mới train).
+- Chạy `eval_golden_set` **1 lần** với `modelRole: "both"` (`baselineModelPath` + `candidateModelPath`), hoặc tách 2 lần (`baseline` và `candidate`) trên cùng `goldenDataYaml` & `goldenChecksum`.
 - Chạy `compare_models`: Core tự đọc bản `baseline` & `candidate` đã persist trong SQLite, tính `delta = candidate - baseline`, trả `KEEP_BASELINE` nếu `delta.map50 < 0` hoặc recall dưới ngưỡng `evaluation.minRecallByClass`, ngược lại `PROMOTE_CANDIDATE` (`productionChanged` luôn là `false`).
 - Chạy `generate_report` để ghi `<runId>-evaluation.json` và `.md` vào `artifacts/`.
 

@@ -66,7 +66,19 @@ def start(request, data):
         if not candidate.is_file() or candidate.stat().st_size == 0:
             raise ToolError("CHECKPOINT_MISSING", "Training completed without a valid best.pt")
         pid_file.write_text(json.dumps({"pid": os.getpid(), "runId": request["runId"], "finishedAt": utc_now(), "status": "COMPLETED"}), encoding="utf-8")
-        return {"source": "ultralytics-local", "status": "COMPLETED", "attempt": data["attempt"], "candidatePath": str(candidate), "candidateSha256": sha256_file(candidate), "saveDir": str(save_dir), "metrics": serializable_metrics(getattr(results, "results_dict", {}) or {})}
+        production_model = guard_path(data["workspaceRoot"], str(Path(data["workspaceConfig"]["paths"]["models"]) / "production" / "best.pt"))
+        has_production_model = production_model.is_file() and production_model.stat().st_size > 0
+        return {
+            "source": "ultralytics-local",
+            "status": "COMPLETED",
+            "attempt": data["attempt"],
+            "candidatePath": str(candidate),
+            "candidateSha256": sha256_file(candidate),
+            "saveDir": str(save_dir),
+            "hasProductionModel": has_production_model,
+            "productionModelPath": str(production_model) if has_production_model else None,
+            "metrics": serializable_metrics(getattr(results, "results_dict", {}) or {}),
+        }
     except ToolError as exc:
         pid_file.write_text(json.dumps({"pid": os.getpid(), "runId": request["runId"], "finishedAt": utc_now(), "status": "FAILED", "errorCode": exc.code}), encoding="utf-8")
         raise

@@ -133,14 +133,6 @@ export function compactToolOutput(
     if (rejectedPaths.length > 0) summary.sampleRejectedPaths = rejectedPaths.slice(0, MAX_SAMPLE_ITEMS)
     if (borderlinePaths.length > 0) summary.sampleBorderlinePaths = borderlinePaths.slice(0, MAX_SAMPLE_ITEMS)
     if (failures.length > 0) summary.sampleFailures = failures.slice(0, MAX_SAMPLE_ITEMS)
-  } else if (tool === 'verify_batch') {
-    for (const key of ['batchId', 'annotated', 'unannotated', 'evidenceSha256'] as const) {
-      if (safe[key] !== undefined) summary[key] = safe[key]!
-    }
-    const missingIds = asArray(safe.missingIds)
-    summary.missingCount = missingIds.length
-    if (missingIds.length > MAX_SAMPLE_ITEMS) truncated = true
-    if (missingIds.length > 0) summary.sampleMissingIds = missingIds.slice(0, MAX_SAMPLE_ITEMS)
   } else if (tool === 'eval_golden_set' || tool === 'compare_models' || tool === 'start_training') {
     if (safe.metrics !== undefined) summary.metrics = compactMetrics(safe.metrics)
     if (safe.delta !== undefined) summary.delta = safe.delta

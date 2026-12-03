@@ -265,26 +265,6 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     mutation: true,
   },
   {
-    name: "drive_upload",
-    description:
-      "Upload one guarded local file or a parallel sources batch to a Drive folder; default concurrency is 8 (maximum 16).",
-    script: "tools/drive_manager.py",
-    action: "upload",
-    inputSchema: object(
-      {
-        source: string(),
-        sources: stringArray,
-        folderId: string(),
-        concurrency: integer(1, 16),
-      },
-      ["folderId"],
-    ),
-    allowedAgents: ["data-agent"],
-    approvalPolicy: "never",
-    timeoutMs: 900_000,
-    pathFields: ["source", "sources"],
-  },
-  {
     name: "process_images",
     description:
       "Convert one image or a parallel batch (imagePaths or sourceDir) to validated JPG while preserving originals and deduplicating identical hashes.",
@@ -350,45 +330,19 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     pathFields: ["imagePaths", "sourceDir"],
   },
   {
-    name: "verify_batch",
-    description:
-      "Verify remote annotation state and return evidence for every requested image ID.",
-    script: "tools/roboflow_manager.py",
-    action: "verify_batch",
-    inputSchema: object(
-      { remoteIds: stringArray, batchId: string(), evidencePath: string() },
-      ["remoteIds", "batchId"],
-    ),
-    allowedAgents: ["data-agent"],
-    approvalPolicy: "never",
-    timeoutMs: 120_000,
-    pathFields: ["evidencePath"],
-  },
-  {
-    name: "generate_version",
-    description:
-      "Create a new immutable dataset version after approval and evidence verification.",
-    script: "tools/roboflow_manager.py",
-    action: "generate_version",
-    inputSchema: object({
-      batchId: string(),
-      evidencePath: string(),
-      settings: freeObject,
-    }),
-    allowedAgents: ["data-agent"],
-    approvalPolicy: "dataset-version",
-    timeoutMs: 300_000,
-    pathFields: ["evidencePath"],
-    mutation: true,
-  },
-  {
     name: "export_yolo",
     description:
-      "Export an immutable Roboflow version in YOLO format and validate data.yaml.",
+      "Export the latest (or specified) Roboflow dataset version in YOLO format into datasets/v<N> and validate data.yaml.",
     script: "tools/roboflow_manager.py",
     action: "export_yolo",
-    inputSchema: object({ versionId: string(), destination: string() }),
-    allowedAgents: ["data-agent"],
+    inputSchema: object(
+      {
+        versionId: string("Optional Roboflow version number, <project>/<version>, or 'latest' (default: 'latest')"),
+        destination: string("Optional workspace-relative export directory (default: datasets/v<version>)"),
+      },
+      [],
+    ),
+    allowedAgents: ["data-agent", "trainer-agent"],
     approvalPolicy: "never",
     timeoutMs: 600_000,
     pathFields: ["destination"],
@@ -403,7 +357,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     inputSchema: object({ datasetPath: string(), goldenPath: string() }, [
       "datasetPath",
     ]),
-    allowedAgents: ["data-agent"],
+    allowedAgents: ["data-agent", "trainer-agent"],
     approvalPolicy: "never",
     timeoutMs: 300_000,
     pathFields: ["datasetPath", "goldenPath"],
@@ -474,20 +428,25 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: "eval_golden_set",
     description:
-      "Evaluate one model against the fixed validated golden manifest; reject invalid supported config values and report ignored unknown config keys.",
+      "Evaluate baseline, candidate, or both models in a single call against the fixed validated golden manifest; reject invalid supported config values and report ignored unknown config keys.",
     script: "tools/evaluate_model.py",
     action: "evaluate",
-    inputSchema: object({
-      modelPath: string(),
-      goldenDataYaml: string(),
-      goldenChecksum: string(),
-      config: freeObject,
-      modelRole: { type: "string", enum: ["baseline", "candidate"] },
-    }),
+    inputSchema: object(
+      {
+        modelPath: string("Model weights path for single-role evaluation (baseline or candidate)"),
+        baselineModelPath: string("Baseline model weights path when modelRole='both'"),
+        candidateModelPath: string("Candidate model weights path when modelRole='both'"),
+        goldenDataYaml: string(),
+        goldenChecksum: string("Optional expected Golden Test Set checksum (auto-computed and verified immutable if omitted)"),
+        config: freeObject,
+        modelRole: { type: "string", enum: ["baseline", "candidate", "both"] },
+      },
+      ["goldenDataYaml", "config", "modelRole"],
+    ),
     allowedAgents: ["evaluator-agent"],
     approvalPolicy: "never",
     timeoutMs: 2 * 60 * 60_000,
-    pathFields: ["modelPath", "goldenDataYaml"],
+    pathFields: ["modelPath", "baselineModelPath", "candidateModelPath", "goldenDataYaml"],
   },
   {
     name: "compare_models",

@@ -106,10 +106,14 @@ test('DSH zero-CLI onboarding lifecycle: install -> configure -> init_workspace 
     assert.equal(created.workspaceId, 'oyster-v1')
     assert.deepEqual(created.classes, ['pinhead', 'mature'])
 
-    const listed = await tools.get('list_workspaces')!.execute({}, {}) as { workspaces: Array<{ workspaceId: string; valid: boolean }> }
+    const listed = await tools.get('list_workspaces')!.execute({}, {}) as {
+      workspaces: Array<{ workspaceId: string; valid: boolean; hasProductionModel?: boolean; goldenSetReady?: boolean }>
+    }
     assert.equal(listed.workspaces.length, 1)
     assert.equal(listed.workspaces[0]?.workspaceId, 'oyster-v1')
     assert.equal(listed.workspaces[0]?.valid, true)
+    assert.equal(listed.workspaces[0]?.hasProductionModel, false)
+    assert.equal(listed.workspaces[0]?.goldenSetReady, false)
 
     const status3 = await tools.get('mlops_onboarding_status')!.execute({}, {}) as { status: string; ready: boolean }
     assert.equal(status3.status, 'READY')

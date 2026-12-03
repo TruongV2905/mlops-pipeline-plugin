@@ -78,11 +78,11 @@ export function evaluateStageRouting(run: RunRecord, context: RoutingContext = {
     case 'WAITING_ANNOTATION':
       return {
         stage: run.stage,
-        nextStage: 'WAITING_DATASET_APPROVAL',
+        nextStage: 'EXPORTING',
         requiresLLM: false,
         targetAgent: null,
-        reason: 'Batch verification relies on deterministic manifest/evidence checksums',
-        action: 'VERIFY_BATCH_EVIDENCE',
+        reason: 'User annotates and creates dataset version on Roboflow; export latest YOLO dataset deterministically',
+        action: 'EXPORT_LATEST_DATASET',
       }
     case 'WAITING_DATASET_APPROVAL':
       return {

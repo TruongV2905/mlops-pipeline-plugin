@@ -405,8 +405,19 @@ export class ToolRegistry {
       terminal.data.newImages = newImages
       terminal.data.duplicateSha256 = duplicates
     }
-    if (definition.name === 'eval_golden_set' && typeof terminal.data.modelRole === 'string' && typeof terminal.data.goldenChecksum === 'string' && isJsonObject(terminal.data.metrics)) {
-      this.store.saveEvaluation(invocation.workspaceId, invocation.runId, terminal.data.modelRole, terminal.data.goldenChecksum, terminal.data.metrics)
+    if (definition.name === 'eval_golden_set' && typeof terminal.data.goldenChecksum === 'string') {
+      if (terminal.data.modelRole === 'both') {
+        const baseline = isJsonObject(terminal.data.baseline) ? terminal.data.baseline : undefined
+        const candidate = isJsonObject(terminal.data.candidate) ? terminal.data.candidate : undefined
+        if (baseline && isJsonObject(baseline.metrics)) {
+          this.store.saveEvaluation(invocation.workspaceId, invocation.runId, 'baseline', terminal.data.goldenChecksum, baseline.metrics)
+        }
+        if (candidate && isJsonObject(candidate.metrics)) {
+          this.store.saveEvaluation(invocation.workspaceId, invocation.runId, 'candidate', terminal.data.goldenChecksum, candidate.metrics)
+        }
+      } else if (typeof terminal.data.modelRole === 'string' && isJsonObject(terminal.data.metrics)) {
+        this.store.saveEvaluation(invocation.workspaceId, invocation.runId, terminal.data.modelRole, terminal.data.goldenChecksum, terminal.data.metrics)
+      }
     }
     const artifactRef = `art_${randomUUID()}`
     this.store.saveToolArtifact(artifactRef, invocation.workspaceId, invocation.runId, definition.name, redact(terminal.data) as JsonObject)

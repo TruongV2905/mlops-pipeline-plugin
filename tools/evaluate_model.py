@@ -17,33 +17,57 @@ def evaluate(request, data):
         from ultralytics import YOLO
     except ImportError as exc:
         raise ToolError("DEPENDENCY_MISSING", "ultralytics is required for evaluation") from exc
-    model_path = guard_path(data["workspaceRoot"], data["modelPath"])
     golden_yaml = guard_path(data["workspaceRoot"], data["goldenDataYaml"])
-    if not model_path.is_file(): raise ToolError("MODEL_MISSING", "Evaluation model does not exist")
     if not golden_yaml.is_file(): raise ToolError("INVALID_GOLDEN_SET", "Golden data.yaml does not exist")
     actual_checksum = checksum_tree(golden_yaml.parent)
-    if data["goldenChecksum"] != actual_checksum:
+    expected_checksum = data.get("goldenChecksum")
+    if expected_checksum and expected_checksum != actual_checksum:
         raise ToolError(
             "INVALID_GOLDEN_SET",
             "Golden manifest checksum does not match the fixed set",
-            {"expected": data["goldenChecksum"], "actual": actual_checksum, "actualChecksum": actual_checksum},
+            {"expected": expected_checksum, "actual": actual_checksum, "actualChecksum": actual_checksum},
         )
     configure_ultralytics_for_sandbox(read_only_dataset=True)
-    emit(request, "STAGE_PROGRESS", {"stage": "EVALUATING", "modelRole": data["modelRole"], "status": "STARTED"})
     allowed, ignored_keys = validate_eval_config(data["config"])
     eval_run_dir = guard_path(data["workspaceRoot"], str(Path(data["workspaceConfig"]["paths"]["runs"]) / request["runId"]), mutation=True)
     eval_run_dir.mkdir(parents=True, exist_ok=True)
+
+    role = data["modelRole"]
+    if role == "both":
+        if not data.get("baselineModelPath") or not data.get("candidateModelPath"):
+            raise ToolError("INVALID_INPUT", "modelRole='both' requires both baselineModelPath and candidateModelPath")
+        baseline = _evaluate_single(YOLO, request, data["workspaceRoot"], data["baselineModelPath"], "baseline", golden_yaml, actual_checksum, eval_run_dir, allowed, ignored_keys)
+        candidate = _evaluate_single(YOLO, request, data["workspaceRoot"], data["candidateModelPath"], "candidate", golden_yaml, actual_checksum, eval_run_dir, allowed, ignored_keys)
+        return {
+            "source": "ultralytics-local",
+            "modelRole": "both",
+            "goldenChecksum": actual_checksum,
+            "baseline": baseline,
+            "candidate": candidate,
+            "ignoredConfigKeys": ignored_keys,
+        }
+
+    if not data.get("modelPath"):
+        raise ToolError("INVALID_INPUT", f"modelRole='{role}' requires modelPath")
+    return _evaluate_single(YOLO, request, data["workspaceRoot"], data["modelPath"], role, golden_yaml, actual_checksum, eval_run_dir, allowed, ignored_keys)
+
+
+def _evaluate_single(YOLO, request, workspace_root, raw_model_path, role, golden_yaml, actual_checksum, eval_run_dir, allowed, ignored_keys):
+    model_path = guard_path(workspace_root, raw_model_path)
+    if not model_path.is_file():
+        raise ToolError("MODEL_MISSING", f"Evaluation model does not exist ({role})")
+    emit(request, "STAGE_PROGRESS", {"stage": "EVALUATING", "modelRole": role, "status": "STARTED"})
     try:
         with contextlib.redirect_stdout(sys.stderr):
             result = YOLO(str(model_path)).val(
                 data=str(golden_yaml),
                 project=str(eval_run_dir),
-                name=f"eval-{data['modelRole']}",
+                name=f"eval-{role}",
                 exist_ok=True,
                 **allowed,
             )
     except Exception as exc:
-        raise ToolError("EVALUATION_FAILED", "Ultralytics evaluation failed", {"error": str(exc)}) from exc
+        raise ToolError("EVALUATION_FAILED", f"Ultralytics evaluation failed ({role})", {"error": str(exc)}) from exc
     box = result.box
     names = result.names
     per_class = {}
@@ -58,11 +82,11 @@ def evaluate(request, data):
         "map50": float(box.map50), "map50_95": float(box.map), "precision": float(box.mp), "recall": float(box.mr),
         "perClass": per_class, "confusionMatrix": matrix.tolist() if hasattr(matrix, "tolist") else None,
     }
-    emit(request, "EVAL_SUMMARY", {"modelRole": data["modelRole"], "goldenChecksum": actual_checksum, **metrics})
+    emit(request, "EVAL_SUMMARY", {"modelRole": role, "goldenChecksum": actual_checksum, **metrics})
     final_checksum = checksum_tree(golden_yaml.parent)
     if final_checksum != actual_checksum:
         raise ToolError("GOLDEN_SET_MUTATED", "Evaluation changed protected Golden Test Set content", {"before": actual_checksum, "after": final_checksum})
-    return {"source": "ultralytics-local", "modelRole": data["modelRole"], "modelPath": str(model_path), "modelSha256": sha256_file(model_path), "goldenChecksum": actual_checksum, "metrics": metrics, "ignoredConfigKeys": ignored_keys}
+    return {"source": "ultralytics-local", "modelRole": role, "modelPath": str(model_path), "modelSha256": sha256_file(model_path), "goldenChecksum": actual_checksum, "metrics": metrics, "ignoredConfigKeys": ignored_keys}
 
 
 def validate_eval_config(config):

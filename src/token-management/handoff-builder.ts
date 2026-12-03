@@ -32,7 +32,7 @@ export async function buildStructuredHandoff(
     const guarded = await workspaces.guard(run.workspaceId, audit.data.dataYaml, 'read')
     datasetRef = guarded.relativePath.replace(/\\/g, '/')
     auditStatus = 'PASSED'
-    const versionEvent = latest('generate_version')
+    const versionEvent = latest('export_yolo')
     if (versionEvent && typeof versionEvent.data.versionId === 'string') {
       datasetVersion = versionEvent.data.versionId
     } else {

@@ -60,6 +60,10 @@ export interface DiscoveredWorkspaceSummary {
   classes?: string[]
   mode?: 'local' | 'cloud'
   error?: string
+  hasProductionModel?: boolean
+  productionModelPath?: string | null
+  goldenSetReady?: boolean
+  goldenDataYaml?: string | null
   envConfigured: {
     hasEnvFile: boolean
     geminiConfigured: boolean
@@ -388,12 +392,20 @@ export async function listDiscoveredWorkspaces(workspaceRoot: string): Promise<D
 
     try {
       const resolved = await registry.resolve(entry.name, true)
+      const productionModelAbs = path.join(resolved.root, resolved.config.paths.models, 'production', 'best.pt')
+      const hasProductionModel = existsSync(productionModelAbs)
+      const goldenYamlAbs = path.join(resolved.root, resolved.config.paths.goldenTestSet, 'data.yaml')
+      const goldenSetReady = existsSync(goldenYamlAbs)
       summaries.push({
         workspaceId: resolved.id,
         valid: true,
         domain: resolved.config.domain,
         classes: resolved.config.classes,
         mode: resolved.config.mode,
+        hasProductionModel,
+        productionModelPath: hasProductionModel ? path.join(resolved.config.paths.models, 'production', 'best.pt').replace(/\\/g, '/') : null,
+        goldenSetReady,
+        goldenDataYaml: goldenSetReady ? path.join(resolved.config.paths.goldenTestSet, 'data.yaml').replace(/\\/g, '/') : null,
         envConfigured,
       })
     } catch (error) {

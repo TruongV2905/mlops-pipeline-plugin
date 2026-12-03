@@ -340,11 +340,9 @@ Cloud mode bổ sung:
 2. `drive_download` tải vào path đã guard; dùng `fileIds[]` + `destinations[]` để tải song song thay vì gọi từng ảnh.
 3. `vision_triage` hỗ trợ batch song song qua `sourceDir`/`imagePaths[]` (`auto` dùng `local_quality_gate` + Gemini + `vision_cache`).
 4. `roboflow_upload` hỗ trợ `sourceDir: "images/processed"` hoặc `imagePaths[]` upload song song (mặc định 8 luồng) và lưu mapping SHA/remote ID.
-5. `verify_batch` xác minh trạng thái annotation và evidence.
-6. Operator cấp approval `dataset-version`.
-7. `generate_version` tạo version bất biến.
-8. `export_yolo` export sang thư mục version mới.
-9. Pipeline tiếp tục audit, training và evaluation như local mode.
+5. Người dùng tự gán nhãn và tạo dataset version mới trực tiếp trên Roboflow UI.
+6. Chuyển sang giai đoạn Training: `probe_hardware` kiểm tra phần cứng → `export_yolo` (mặc định `versionId: "latest"`, tự lấy version mới nhất về `datasets/v<N>`) → `audit_dataset` → duyệt `start-training` → `start_training`.
+7. Pipeline tiếp tục evaluation như local mode.
 
 User click hoặc thông báo ngoài hệ thống không thay thế evidence. Nếu Roboflow SDK không chứng minh đủ annotation state, cung cấp evidence JSON có checksum theo contract tool.
 
@@ -365,14 +363,11 @@ User click hoặc thông báo ngoài hệ thống không thay thế evidence. N�
 | `scan_images` | `source`, `stableSeconds?` | Không | Tính SHA-256, bỏ file chưa ổn định |
 | `drive_list` | `folderId`, `pageToken?` | Không | Có pagination |
 | `drive_download` | Một file: `fileId`, `destination`; batch: `fileIds[]`, `destinations[]`, `concurrency?` | Không | Mọi destination phải trong workspace; batch tối đa 256 file, concurrency mặc định 8, tối đa 16 |
-| `drive_upload` | Một file: `source`, `folderId`; batch: `sources[]`, `folderId`, `concurrency?` | Không | Mọi source phải trong workspace; batch tối đa 256 file, concurrency mặc định 8, tối đa 16 |
 | `process_images` | Một ảnh: `imagePath`, `destinationDir`; batch: `imagePaths[]` hoặc `sourceDir`, `destinationDir`, `maxPixels?`, `concurrency?` | Không | Giữ original, tạo JPG; dedup SHA-256; batch tối đa 512 ảnh, concurrency mặc định 4 |
 | `vision_triage` | Một ảnh: `imagePath`; batch: `imagePaths[]` hoặc `sourceDir`, `provider`, `context`, `concurrency?` | Không | Provider `auto`/`gemini`/`local_rule`/`manual`; tự move `REJECTED`/`BORDERLINE` |
 | `roboflow_upload` | `batchId` + (`imagePaths[]` hoặc `sourceDir`), `concurrency?` | Không | Dedup SHA-256, upload song song mặc định 8 luồng (tối đa 16) |
-| `verify_batch` | `remoteIds`, `batchId`, `evidencePath?` | Không | Trả evidence annotation |
-| `generate_version` | `batchId`, `evidencePath`, `settings` | `dataset-version` | Version bất biến |
-| `export_yolo` | `versionId`, `destination` | Không | Validate `data.yaml`, không overwrite |
-| `audit_dataset` | `datasetPath`, `goldenPath?` | Không | Kiểm tra label, bbox, split, leakage |
+| `export_yolo` | `versionId?` (`latest` mặc định), `destination?` | Không | Tải version mới nhất (hoặc chỉ định) từ Roboflow về `datasets/v<N>`, validate `data.yaml`, không overwrite (dùng được bởi `data-agent` và `trainer-agent`) |
+| `audit_dataset` | `datasetPath`, `goldenPath?` | Không | Kiểm tra label, bbox, split, leakage (dùng được bởi `data-agent` và `trainer-agent`) |
 
 ### 9.3. Trainer tools
 
@@ -388,7 +383,7 @@ User click hoặc thông báo ngoài hệ thống không thay thế evidence. N�
 
 | Tool | Input chính | Approval | Ghi chú |
 | --- | --- | --- | --- |
-| `eval_golden_set` | model, golden YAML/checksum, config, role | Không | Role baseline hoặc candidate |
+| `eval_golden_set` | `modelPath` (hoặc `baselineModelPath` + `candidateModelPath`), golden YAML/checksum, config, `modelRole` (`baseline` \| `candidate` \| `both`) | Không | Hỗ trợ đánh giá từng role hoặc gộp cả `baseline` + `candidate` trong 1 lần gọi |
 | `compare_models` | baseline, candidate, className? | Không | Core thay metric caller bằng dữ liệu persist; kiểm tra toàn bộ `minRecallByClass` nếu bỏ qua `className` |
 | `query_run_stats` | `limit?`, `includeEvents?` | Không | Không chấp nhận SQL tùy ý |
 | `generate_report` | comparison, evaluation, destination | Không | Tạo JSON/Markdown, không promote |

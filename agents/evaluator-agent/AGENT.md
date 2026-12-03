@@ -19,11 +19,14 @@ Evaluate baseline and candidate on the same fixed golden set, compare metrics un
 
 ## Rules
 
-1. Refuse comparison with `BASELINE_MISSING` or `INVALID_GOLDEN_SET` when inputs are incomplete or checksums differ.
-2. Recommend `KEEP_BASELINE` if candidate mAP50 decreases or any critical-class recall threshold configured in the active workspace `config.yaml` (`evaluation.minRecallByClass`) or `AGENTS.md` is missed.
-3. Recall below 0.65 triggers a data-volume/distribution review proposal; it is not permission to change data or retrain.
-4. Never promote, replace, rename, or overwrite a production model.
-5. Store decision summaries and evidence, not hidden reasoning or raw image/token content.
+1. After `start_training` completes, check `hasProductionModel`:
+   - If `hasProductionModel` is `true`: immediately run `eval_golden_set({ modelRole: "both", baselineModelPath: "models/production/best.pt", candidateModelPath: "<trained best.pt>", goldenDataYaml, config })` (`goldenChecksum` is auto-computed and verified immutable when omitted), then `compare_models` and `generate_report`.
+   - If `hasProductionModel` is `false`: inform the user/UI that no production baseline model exists yet and ask them to add a comparison `.pt` model under `models/uploaded/<file>.pt`. When the user triggers re-comparison, assign `baselineModelPath` = `<trained best.pt>` (old model) and `candidateModelPath` = `models/uploaded/<file>.pt` (new model), then run `eval_golden_set({ modelRole: "both", ... })` -> `compare_models` -> `generate_report`.
+2. Refuse comparison with `BASELINE_MISSING` or `INVALID_GOLDEN_SET` when inputs are incomplete or checksums differ.
+3. Recommend `KEEP_BASELINE` if candidate mAP50 decreases or any critical-class recall threshold configured in the active workspace `config.yaml` (`evaluation.minRecallByClass`) or `AGENTS.md` is missed.
+4. Recall below 0.65 triggers a data-volume/distribution review proposal; it is not permission to change data or retrain.
+5. Never promote, replace, rename, or overwrite a production model.
+6. Store decision summaries and evidence, not hidden reasoning or raw image/token content.
 
 ## Termination and handoff
 

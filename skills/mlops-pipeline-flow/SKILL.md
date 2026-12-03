@@ -21,17 +21,17 @@ Follow this deterministic lifecycle when operating `mlops-pipeline-plugin`:
 
 ## 2. Pipeline Stages & Role Switching (No DSH Restart Needed)
 
-- **Data stage (`data-agent` or `all`):** `scan_images` -> `process_images` (batch via `imagePaths[]` or `sourceDir`) -> `vision_triage` (batch via `imagePaths[]` or `sourceDir` with `provider: "auto"`; automatically moves `REJECTED` to `images/rejected` and `BORDERLINE` to `images/borderline`) -> (`drive_*` batch via `fileIds[]`+`destinations[]`/`sources[]`, `roboflow_upload` batch via `sourceDir: "images/processed"` or `imagePaths[]`, `verify_batch`, `generate_version` [requires `dataset-version` approval], `export_yolo`) -> `audit_dataset`.
+- **Data stage (`data-agent` or `all`):** `scan_images` -> `process_images` (batch via `imagePaths[]` or `sourceDir`) -> `vision_triage` (batch via `imagePaths[]` or `sourceDir` with `provider: "auto"`; automatically moves `REJECTED` to `images/rejected` and `BORDERLINE` to `images/borderline`) -> (`drive_list`/`drive_download` batch via `fileIds[]`+`destinations[]`, `roboflow_upload` batch via `sourceDir: "images/processed"` or `imagePaths[]`). The user annotates and creates dataset versions directly on Roboflow.
   - When handling multiple images, always call the batch/parallel parameters once instead of looping one image per LLM turn.
-  - Required gate before training: `audit_dataset` must pass (`passed: true`).
 - **Training stage (`trainer-agent` or `all`):**
   - If mounted in single-role mode and `roleLocked` is false, switch live with `switch_agent_role({ role: "trainer-agent" })` (or ask the user to run `/mlops-role trainer-agent`) instead of restarting DSH.
-  - Run `probe_hardware` -> request human CLI approval (`start-training`) -> `start_training`.
+  - Run `probe_hardware` -> fetch the latest dataset version from Roboflow via `export_yolo` (defaults to `versionId: "latest"` into `datasets/v<N>`, or use local dataset) -> run `audit_dataset` (`passed: true` required) -> request human CLI approval (`start-training`) -> `start_training`.
   - On `CUDA_OOM` with `attempts < 2`: `read_stderr` -> `propose_heal_config` -> request new approval (`retry-training`) -> `start_training`.
 - **Evaluation & comparison (`evaluator-agent` or `all`):**
   - Switch live with `switch_agent_role({ role: "evaluator-agent" })` (or `/mlops-role evaluator-agent`).
-  - Run `eval_golden_set` twice on the same `goldenDataYaml` and `goldenChecksum`: once with `modelRole: "baseline"` (old/production model) and once with `modelRole: "candidate"` (newly trained `best.pt`).
-  - Run `compare_models` -> `generate_report`. Never overwrite `models/production/best.pt`.
+  - Check `hasProductionModel` (returned by `start_training` and `list_workspaces`):
+    - **Branch A (`hasProductionModel: true`):** Immediately call `eval_golden_set({ modelRole: "both", baselineModelPath: "models/production/best.pt", candidateModelPath: "<trained best.pt>", goldenDataYaml, config })` (`goldenChecksum` is auto-computed and verified immutable when omitted) -> `compare_models` -> `generate_report`.
+    - **Branch B (`hasProductionModel: false`):** Notify the user/UI to add a `.pt` model under `models/uploaded/<file>.pt`. When the user clicks re-compare, call `eval_golden_set({ modelRole: "both", baselineModelPath: "<trained best.pt>", candidateModelPath: "models/uploaded/<file>.pt", goldenDataYaml, config })` -> `compare_models` -> `generate_report`. Never overwrite `models/production/best.pt`.
 
 ## 3. Where to Read in `docs/` If Unsure
 
