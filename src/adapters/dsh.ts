@@ -45,8 +45,9 @@ interface DshCommandsService {
 interface DshSystemPromptService {
   section(definition: {
     name: string
-    order?: number
-    content: string
+    order: number
+    text: string
+    interpolate?: boolean
   }): () => void
 }
 export type DshInjectHandle = (() => void) | { dispose?: () => void } | void
@@ -158,7 +159,8 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
     systemPromptSectionDisposer = activeSystemPromptService.section({
       name: 'mlops-pipeline-context',
       order: 90,
-      content,
+      text: content,
+      interpolate: false,
     })
   }
 

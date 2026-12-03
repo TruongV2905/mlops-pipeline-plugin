@@ -219,8 +219,11 @@ test('DSH adapter uses ctx.inject for commands and systemPrompt without direct p
       },
     },
     systemPrompt: {
-      section(def: { name: string; content: string }) {
-        sections.set(def.name, def.content)
+      section(def: { name: string; order: number; text: string; interpolate?: boolean }) {
+        assert.equal(typeof def.text, 'string')
+        assert.ok(def.text.length > 0)
+        assert.equal(def.interpolate, false)
+        sections.set(def.name, def.text)
         return () => { sections.delete(def.name) }
       },
     },

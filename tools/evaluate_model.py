@@ -23,9 +23,17 @@ def evaluate(request, data):
         raise ToolError("INVALID_GOLDEN_SET", "Golden manifest checksum does not match the fixed set", {"actualChecksum": actual_checksum})
     emit(request, "STAGE_PROGRESS", {"stage": "EVALUATING", "modelRole": data["modelRole"], "status": "STARTED"})
     allowed = {key: value for key, value in data["config"].items() if key in {"imgsz", "batch", "device", "workers", "conf", "iou", "seed"}}
+    eval_run_dir = guard_path(data["workspaceRoot"], str(Path(data["workspaceConfig"]["paths"]["runs"]) / request["runId"]), mutation=True)
+    eval_run_dir.mkdir(parents=True, exist_ok=True)
     try:
         with contextlib.redirect_stdout(sys.stderr):
-            result = YOLO(str(model_path)).val(data=str(golden_yaml), **allowed)
+            result = YOLO(str(model_path)).val(
+                data=str(golden_yaml),
+                project=str(eval_run_dir),
+                name=f"eval-{data['modelRole']}",
+                exist_ok=True,
+                **allowed,
+            )
     except Exception as exc:
         raise ToolError("EVALUATION_FAILED", "Ultralytics evaluation failed", {"error": str(exc)}) from exc
     box = result.box
