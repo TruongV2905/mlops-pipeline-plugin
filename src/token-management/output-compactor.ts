@@ -16,13 +16,19 @@ export function compactToolOutput(
   let truncated = false
   const summary: JsonObject = {}
 
-  const preserveKeys = ['source', 'passed', 'verified', 'complete', 'recommendation', 'reason', 'code', 'message', 'approvalRequired', 'nextAttempt', 'modelRole', 'goldenChecksum', 'versionId', 'exportPath', 'dataYaml', 'candidatePath', 'jsonPath', 'markdownPath', 'processedPath', 'nextPageToken', 'confirmedStopped', 'productionChanged', 'cacheHit', 'decision', 'confidence', 'traceId'] as const
+  const preserveKeys = ['source', 'passed', 'verified', 'complete', 'recommendation', 'reason', 'code', 'message', 'approvalRequired', 'nextAttempt', 'modelRole', 'goldenChecksum', 'versionId', 'exportPath', 'dataYaml', 'candidatePath', 'jsonPath', 'markdownPath', 'processedPath', 'routedPath', 'routedAction', 'nextPageToken', 'confirmedStopped', 'productionChanged', 'cacheHit', 'decision', 'confidence', 'traceId'] as const
   for (const key of preserveKeys) {
     if (safe[key] !== undefined) summary[key] = safe[key]!
+  }
+  if (safe.details !== undefined) {
+    const compactedDetails = compactValue(safe.details)
+    summary.details = compactedDetails.value
+    if (compactedDetails.truncated) truncated = true
   }
 
   if (tool === 'scan_images') {
     const images = asArray(safe.images)
+    const hasNewImages = Array.isArray(safe.newImages)
     const newImages = asArray(safe.newImages)
     const duplicateSha256 = asArray(safe.duplicateSha256)
     const skipped = asArray(safe.skipped)
@@ -33,7 +39,7 @@ export function compactToolOutput(
     if (images.length > MAX_SAMPLE_ITEMS || newImages.length > MAX_SAMPLE_ITEMS || skipped.length > MAX_SAMPLE_ITEMS) {
       truncated = true
     }
-    const sampleSource = newImages.length > 0 ? newImages : images
+    const sampleSource = hasNewImages ? newImages : images
     summary.samplePaths = sampleSource.slice(0, MAX_SAMPLE_ITEMS).map((item) => {
       if (isObject(item) && typeof item.path === 'string') return item.path
       return String(item)
@@ -92,6 +98,7 @@ export function compactToolOutput(
     if (safe.delta !== undefined) summary.delta = safe.delta
     if (safe.checkedClasses !== undefined) summary.checkedClasses = safe.checkedClasses
     if (safe.attempt !== undefined) summary.attempt = safe.attempt
+    if (safe.ignoredConfigKeys !== undefined) summary.ignoredConfigKeys = safe.ignoredConfigKeys
   } else if (tool === 'query_run_stats') {
     const runs = asArray(safe.runs)
     const events = asArray(safe.events)
@@ -187,4 +194,32 @@ function isObject(value: unknown): value is JsonObject {
 
 function clipString(value: string, maxChars: number): string {
   return value.length > maxChars ? `${value.slice(0, maxChars)}...` : value
+}
+
+function compactValue(value: JsonValue, depth = 0): { value: JsonValue; truncated: boolean } {
+  if (typeof value === 'string') {
+    const clipped = clipString(value, MAX_STRING_CHARS)
+    return { value: clipped, truncated: clipped !== value }
+  }
+  if (Array.isArray(value)) {
+    let truncated = value.length > MAX_SAMPLE_ITEMS
+    const items = value.slice(0, MAX_SAMPLE_ITEMS).map((item) => {
+      const next = depth >= 2 ? { value: item, truncated: false } : compactValue(item, depth + 1)
+      if (next.truncated) truncated = true
+      return next.value
+    })
+    return { value: items, truncated }
+  }
+  if (isObject(value)) {
+    if (depth >= 2) return { value, truncated: false }
+    let truncated = false
+    const out: JsonObject = {}
+    for (const [key, item] of Object.entries(value)) {
+      const next = compactValue(item, depth + 1)
+      out[key] = next.value
+      if (next.truncated) truncated = true
+    }
+    return { value: out, truncated }
+  }
+  return { value, truncated: false }
 }

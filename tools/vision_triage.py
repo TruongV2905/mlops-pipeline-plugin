@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import os
+import shutil
 import uuid
 from pathlib import Path
 
@@ -20,29 +21,30 @@ def triage(_request, data):
     policy = data.get("visionPolicy") or {}
 
     if provider == "manual":
-        return {
+        result = {
             "decision": "BORDERLINE",
             "gateOutcome": "UNCERTAIN",
             "reason": "Manual review requested; no automated quality claim was made",
             "confidence": None,
             "source": "manual",
         }
+        return attach_routing(data, image_path, result)
     if provider == "local_rule":
-        return assess_local_quality(image_path, policy)
+        return attach_routing(data, image_path, assess_local_quality(image_path, policy))
     if provider == "gemini":
         local_gate = assess_local_quality(image_path, policy) if policy.get("localQualityGate") == "shadow" else None
         result = gemini(image_path, context, policy)
         if local_gate is not None:
             result["shadowLocalGate"] = compact_shadow(local_gate)
-        return result
+        return attach_routing(data, image_path, result)
     if provider == "auto":
         gate_mode = policy.get("localQualityGate", "shadow")
         local_assessment = assess_local_quality(image_path, policy) if gate_mode != "disabled" else None
         if gate_mode == "enabled" and local_assessment is not None:
             if local_assessment["gateOutcome"] in ("ACCEPT", "REJECT"):
-                return {**local_assessment, "gateMode": "enabled", "llmSkipped": True}
+                return attach_routing(data, image_path, {**local_assessment, "gateMode": "enabled", "llmSkipped": True})
             if policy.get("uncertainAction") == "manual_review":
-                return {
+                result = {
                     "decision": "BORDERLINE",
                     "gateOutcome": "UNCERTAIN",
                     "reason": f"Local gate uncertain ({local_assessment['reason']}); routed to manual review",
@@ -51,11 +53,12 @@ def triage(_request, data):
                     "gateMode": "enabled",
                     "perceptualHash": local_assessment.get("perceptualHash"),
                 }
+                return attach_routing(data, image_path, result)
         result = gemini(image_path, context, policy)
         if local_assessment is not None:
             result["shadowLocalGate"] = compact_shadow(local_assessment)
         result["gateMode"] = gate_mode
-        return result
+        return attach_routing(data, image_path, result)
     raise ToolError("INVALID_PROVIDER", "provider must be auto, gemini, local_rule, or manual")
 
 
@@ -287,6 +290,57 @@ def compact_shadow(local_assessment: dict) -> dict:
         "confidence": local_assessment.get("confidence"),
         "perceptualHash": local_assessment.get("perceptualHash"),
     }
+
+
+def attach_routing(data: dict, image_path: Path, result: dict) -> dict:
+    routed = route_triaged_image(data, image_path, result.get("decision"))
+    return {**result, **routed} if routed else result
+
+
+def route_triaged_image(data: dict, image_path: Path, decision: str | None) -> dict:
+    if decision not in VALID_DECISIONS:
+        return {}
+    workspace_root = data.get("workspaceRoot")
+    if not isinstance(workspace_root, str) or not workspace_root or not image_path.is_file():
+        return {}
+    images_rel = ((data.get("workspaceConfig") or {}).get("paths") or {}).get("images") or "images"
+    processed_dir = guard_path(workspace_root, str(Path(images_rel) / "processed"))
+    borderline_dir = guard_path(workspace_root, str(Path(images_rel) / "borderline"), mutation=True)
+    rejected_dir = guard_path(workspace_root, str(Path(images_rel) / "rejected"), mutation=True)
+
+    target_dirs = {
+        "REJECTED": rejected_dir,
+        "BORDERLINE": borderline_dir,
+        "KEPT": processed_dir,
+    }
+    target_dir = target_dirs[decision]
+    in_processed = _is_under(image_path, processed_dir)
+    in_borderline = _is_under(image_path, borderline_dir)
+    in_rejected = _is_under(image_path, rejected_dir)
+
+    if decision == "KEPT" and not in_borderline:
+        return {}
+    if _is_under(image_path, target_dir):
+        return {"routedPath": str(image_path), "routedAction": f"already_in_{target_dir.name}"}
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = guard_path(workspace_root, str(target_dir / image_path.name), mutation=True)
+    should_move = in_processed or in_borderline or in_rejected
+    if should_move:
+        shutil.move(str(image_path), str(target))
+        action = "moved"
+    else:
+        shutil.copy2(str(image_path), str(target))
+        action = "copied"
+    return {"routedPath": str(target), "routedAction": action}
+
+
+def _is_under(candidate: Path, parent: Path) -> bool:
+    try:
+        candidate.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
 
 
 if __name__ == "__main__":

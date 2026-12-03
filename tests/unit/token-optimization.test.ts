@@ -176,6 +176,26 @@ test('TO-04: 1000-image output is compacted, persisted, and retrievable with wor
   })
   assert.equal(failedAudit.status, 'FAILED')
   assert.equal(failedAudit.summary.passed, false)
+
+  const evalChecksumError = compactToolOutput('eval_golden_set', {
+    code: 'INVALID_GOLDEN_SET',
+    message: 'Golden manifest checksum does not match the fixed set',
+    details: { actualChecksum: '52eb6088deadbeef' },
+  })
+  assert.equal(evalChecksumError.status, 'ERROR')
+  assert.deepEqual(evalChecksumError.summary.details, { actualChecksum: '52eb6088deadbeef' })
+
+  const allDuplicateScan = compactToolOutput('scan_images', {
+    source: 'local-filesystem',
+    images: [{ path: 'images/incoming/renamed_copy.jpg', sha256: 'abc', size: 123 }],
+    newImages: [],
+    duplicateSha256: ['abc'],
+    skipped: [],
+    count: 1,
+  })
+  assert.equal(allDuplicateScan.summary.newCount, 0)
+  assert.equal(allDuplicateScan.summary.duplicateCount, 1)
+  assert.deepEqual(allDuplicateScan.summary.samplePaths, [])
   store.close()
 })
 
@@ -292,6 +312,52 @@ test('TO-07/TO-08/TO-09/TO-10: usage tracking, atomic budget pause/resume, compa
   assert.equal(r3.terminal.data.cacheHit, undefined)
   assert.equal(tokenMgmt.usage.summarize('ws-b', 'run-1').unknownRequests, 1)
   assert.equal(tokenMgmt.usage.summarize('ws-b', 'run-1').coveragePct, 0)
+
+  // 3b) Cached REJECTED hit moves processed file into images/rejected
+  const rejCopy = path.join(wsA.root, 'images', 'processed', 'rej_copy.jpg')
+  await writeFile(rejCopy, 'rejected-image-bytes', 'utf8')
+  const { createHash } = await import('node:crypto')
+  const rejSha = createHash('sha256').update('rejected-image-bytes').digest('hex')
+  const { resolveTokenManagementConfig } = await import('../../src/workspace.js')
+  const policyHash = createHash('sha256').update(JSON.stringify({
+    domain: wsA.config.domain,
+    classes: wsA.config.classes,
+    vision: resolveTokenManagementConfig(wsA.config).vision,
+  })).digest('hex')
+  tokenMgmt.cache.storeDecision({
+    workspaceId: 'ws-a',
+    imageSha256: rejSha,
+    model: 'gemini-2.5-flash',
+    promptVersion: 'vision-triage-v2',
+    policyHash,
+    preprocessingVersion: 'dim=1024:q=85:gate=shadow',
+  }, {
+    decision: 'REJECTED',
+    reason: 'Blurred subject in cache',
+    confidence: 0.92,
+    source: 'gemini',
+  })
+  const oldGeminiModel = process.env.GEMINI_MODEL
+  process.env.GEMINI_MODEL = 'gemini-2.5-flash'
+  try {
+    const cachedReject = await registry.execute({
+      tool: 'vision_triage',
+      agent: 'data-agent',
+      workspaceId: 'ws-a',
+      runId: 'run-1',
+      traceId: 'tr-rej-cache',
+      input: { imagePath: 'images/processed/rej_copy.jpg', provider: 'gemini', context: {} },
+    })
+    assert.equal(cachedReject.terminal.data.cacheHit, true)
+    assert.equal(cachedReject.terminal.data.decision, 'REJECTED')
+    assert.equal(cachedReject.terminal.data.routedAction, 'moved')
+    const { existsSync } = await import('node:fs')
+    assert.equal(existsSync(rejCopy), false)
+    assert.equal(existsSync(path.join(wsA.root, 'images', 'rejected', 'rej_copy.jpg')), true)
+  } finally {
+    if (oldGeminiModel === undefined) delete process.env.GEMINI_MODEL
+    else process.env.GEMINI_MODEL = oldGeminiModel
+  }
 
   // 4) Error and BORDERLINE results are NOT cached
   const rErr = await registry.execute({

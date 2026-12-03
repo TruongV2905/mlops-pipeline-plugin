@@ -26,6 +26,11 @@ const FULL_PYTHON_PACKAGES = [
   'ultralytics==8.4.224',
 ] as const
 
+export const CUDA_TORCH_INDEX_URL = 'https://download.pytorch.org/whl/cu130'
+export const CUDA_TORCH_PACKAGES = ['torch==2.14.1', 'torchvision==0.29.1'] as const
+
+export type PythonBootstrapProfile = 'core' | 'full' | 'gpu'
+
 const CORE_REQUIRED_MODULES = [
   'PIL',
   'pillow_heif',
@@ -71,6 +76,8 @@ export interface PythonProbeResult {
   healthCheck?: Record<string, unknown>
   reused?: boolean
   installer?: 'reused' | 'uv' | 'pip'
+  cudaEnabled?: boolean
+  warnings?: string[]
 }
 
 export interface OnboardingStatusReport {
@@ -188,7 +195,7 @@ export function resolvePythonExecutableInfo(options: {
   processEnvExecutable?: string
   workspaceEnvExecutable?: string
   healthEnvironment?: NodeJS.ProcessEnv
-  profile?: 'core' | 'full'
+  profile?: PythonBootstrapProfile
 }): PythonProbeResult {
   const candidates: Array<{ executable: string; source: PythonProbeResult['source'] }> = []
   if (options.directExecutable?.trim()) {
@@ -234,7 +241,7 @@ export function resolvePythonExecutableInfo(options: {
 export function probePython(
   executable: string,
   pluginRoot: string,
-  options: { environment?: NodeJS.ProcessEnv; profile?: 'core' | 'full' } = {},
+  options: { environment?: NodeJS.ProcessEnv; profile?: PythonBootstrapProfile } = {},
 ): Omit<PythonProbeResult, 'source'> {
   const environment = { ...process.env, ...options.environment }
   const ver = spawnSync(executable, ['--version'], {
@@ -253,7 +260,8 @@ export function probePython(
   if (!existsSync(healthScript)) {
     return { executable, available: true, version }
   }
-  const hc = spawnSync(executable, [healthScript, '--profile', options.profile ?? 'full'], {
+  const healthProfile = options.profile === 'core' ? 'core' : 'full'
+  const hc = spawnSync(executable, [healthScript, '--profile', healthProfile], {
     encoding: 'utf8',
     shell: false,
     windowsHide: true,
@@ -422,21 +430,98 @@ async function loadHealthEnvironment(workspaceRoot: string): Promise<NodeJS.Proc
 
 export function hasRequiredProfileModules(
   healthCheck: Record<string, unknown> | undefined,
-  profile: 'core' | 'full',
+  profile: PythonBootstrapProfile,
 ): boolean {
   if (!healthCheck || healthCheck.supportedPython !== true) return false
   const modules = healthCheck.modules
   if (!modules || typeof modules !== 'object' || Array.isArray(modules)) return false
   const record = modules as Record<string, unknown>
-  const required = profile === 'full' ? FULL_REQUIRED_MODULES : CORE_REQUIRED_MODULES
-  return required.every((name) => record[name] === true)
+  const required = profile === 'core' ? CORE_REQUIRED_MODULES : FULL_REQUIRED_MODULES
+  if (!required.every((name) => record[name] === true)) return false
+  if (profile === 'gpu') {
+    const torchInfo = healthCheck.torch
+    if (!torchInfo || typeof torchInfo !== 'object' || Array.isArray(torchInfo)) return false
+    const torchRecord = torchInfo as Record<string, unknown>
+    return torchRecord.cudaAvailable === true && Boolean(torchRecord.cudaBuild)
+  }
+  return true
+}
+
+export function extractProbeWarnings(healthCheck: Record<string, unknown> | undefined, profile: PythonBootstrapProfile): string[] {
+  if (!healthCheck) return []
+  const warnings = Array.isArray(healthCheck.warnings)
+    ? healthCheck.warnings.filter((item): item is string => typeof item === 'string' && item.length > 0)
+    : []
+  const result = new Set(warnings)
+  if (profile !== 'core') {
+    const torchInfo = healthCheck.torch
+    if (torchInfo && typeof torchInfo === 'object' && !Array.isArray(torchInfo)) {
+      const torchRecord = torchInfo as Record<string, unknown>
+      if (torchRecord.installed === true && !torchRecord.cudaBuild) {
+        result.add('cpu_torch_detected')
+      }
+    }
+  }
+  return [...result]
+}
+
+export function hasNvidiaGpu(): boolean {
+  const res = spawnSync('nvidia-smi', ['--query-gpu=name', '--format=csv,noheader'], {
+    encoding: 'utf8',
+    shell: false,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: 2_000,
+  })
+  return res.status === 0 && (res.stdout || '').trim().length > 0
+}
+
+export function buildPythonInstallPlan(options: {
+  installer: 'pip' | 'uv'
+  profile: PythonBootstrapProfile
+  cuda: boolean
+  pipCacheDir: string
+  venvPython?: string
+  reqPath?: string
+}): string[][] {
+  const { installer, profile, cuda, pipCacheDir, venvPython, reqPath } = options
+  const packages = profile === 'core' ? CORE_PYTHON_PACKAGES : FULL_PYTHON_PACKAGES
+  const shouldInstallCuda = profile === 'gpu' || (profile === 'full' && cuda)
+
+  if (installer === 'uv') {
+    if (!venvPython) throw new Error('venvPython is required for uv install plans')
+    const base = ['pip', 'install', '--python', venvPython]
+    const steps: string[][] = []
+    if (shouldInstallCuda) {
+      steps.push([...base, '--index-url', CUDA_TORCH_INDEX_URL, ...CUDA_TORCH_PACKAGES])
+    }
+    if (!shouldInstallCuda && profile === 'full' && reqPath && existsSync(reqPath)) {
+      steps.push([...base, '-r', reqPath])
+    } else {
+      steps.push([...base, ...packages])
+    }
+    return steps
+  }
+
+  const base = ['-m', 'pip', 'install', '--no-input', '--disable-pip-version-check', '--progress-bar', 'off', '--prefer-binary', '--cache-dir', pipCacheDir]
+  const steps: string[][] = []
+  if (shouldInstallCuda) {
+    steps.push([...base, '--index-url', CUDA_TORCH_INDEX_URL, ...CUDA_TORCH_PACKAGES])
+  }
+  if (!shouldInstallCuda && profile === 'full' && reqPath && existsSync(reqPath)) {
+    steps.push([...base, '-r', reqPath])
+  } else {
+    steps.push([...base, ...packages])
+  }
+  return steps
 }
 
 export async function bootstrapPythonVirtualEnv(options: {
   pluginRoot: string
   workspaceRoot: string
   basePython?: string
-  profile?: 'core' | 'full'
+  profile?: PythonBootstrapProfile
+  cuda?: boolean
   timeoutMs?: number
   signal?: AbortSignal
   reuseExisting?: boolean
@@ -448,7 +533,9 @@ export async function bootstrapPythonVirtualEnv(options: {
   const venvPython = venvPythonPath(options.workspaceRoot)
   const pluginVenvPython = venvPythonPath(options.pluginRoot)
   const reqPath = path.join(options.pluginRoot, 'requirements.txt')
-  const profile = options.profile ?? 'full'
+  const profile: PythonBootstrapProfile = options.profile ?? 'full'
+  const cudaEnabled = profile === 'gpu' ? true : profile === 'core' ? false : (options.cuda ?? hasNvidiaGpu())
+  const effectiveReuseProfile: PythonBootstrapProfile = profile === 'full' && cudaEnabled ? 'gpu' : profile
   const timeoutMs = Math.max(30_000, Math.min(options.timeoutMs ?? 600_000, 1_800_000))
   const reuseExisting = options.reuseExisting ?? true
   const force = options.force ?? false
@@ -459,11 +546,28 @@ export async function bootstrapPythonVirtualEnv(options: {
       ...(process.env.PYTHON_EXECUTABLE ? { processEnvExecutable: process.env.PYTHON_EXECUTABLE } : {}),
     })
 
+  const finalizeProbe = (
+    probe: Omit<PythonProbeResult, 'source'>,
+    source: PythonProbeResult['source'],
+    reused: boolean,
+    installer: 'reused' | 'uv' | 'pip',
+  ): PythonProbeResult => {
+    const warnings = extractProbeWarnings(probe.healthCheck, profile)
+    return {
+      ...probe,
+      source,
+      reused,
+      installer,
+      cudaEnabled,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    }
+  }
+
   if (!force) {
     if (existsSync(venvPython)) {
       const wsProbe = probePython(venvPython, options.pluginRoot, { profile })
-      if (wsProbe.available && hasRequiredProfileModules(wsProbe.healthCheck, profile)) {
-        return { ...wsProbe, source: 'workspace-venv', reused: true, installer: 'reused' }
+      if (wsProbe.available && hasRequiredProfileModules(wsProbe.healthCheck, effectiveReuseProfile)) {
+        return finalizeProbe(wsProbe, 'workspace-venv', true, 'reused')
       }
     }
     if (reuseExisting) {
@@ -488,8 +592,8 @@ export async function bootstrapPythonVirtualEnv(options: {
       }
       for (const candidate of reusableCandidates) {
         const probe = probePython(candidate.executable, options.pluginRoot, { profile })
-        if (probe.available && hasRequiredProfileModules(probe.healthCheck, profile)) {
-          return { ...probe, source: candidate.source, reused: true, installer: 'reused' }
+        if (probe.available && hasRequiredProfileModules(probe.healthCheck, effectiveReuseProfile)) {
+          return finalizeProbe(probe, candidate.source, true, 'reused')
         }
       }
     }
@@ -515,13 +619,15 @@ export async function bootstrapPythonVirtualEnv(options: {
       baseExec: resolvedBaseExec,
       reqPath,
       profile,
+      cuda: cudaEnabled,
+      pipCacheDir,
       timeoutMs,
       ...(options.signal ? { signal: options.signal } : {}),
       extraEnv: installerEnv,
     })
     if (installedWithUv) {
       const probe = probePython(venvPython, options.pluginRoot, { profile })
-      return { ...probe, source: 'workspace-venv', reused: false, installer: 'uv' }
+      return finalizeProbe(probe, 'workspace-venv', false, 'uv')
     }
   }
 
@@ -540,20 +646,25 @@ export async function bootstrapPythonVirtualEnv(options: {
     }
   }
 
-  const installArgs = profile === 'full' && existsSync(reqPath)
-    ? ['-m', 'pip', 'install', '--no-input', '--disable-pip-version-check', '--progress-bar', 'off', '--prefer-binary', '--cache-dir', pipCacheDir, '-r', reqPath]
-    : ['-m', 'pip', 'install', '--no-input', '--disable-pip-version-check', '--progress-bar', 'off', '--prefer-binary', '--cache-dir', pipCacheDir, ...(profile === 'full' ? FULL_PYTHON_PACKAGES : CORE_PYTHON_PACKAGES)]
-
-  const installRes = await runBoundedCommand(venvPython, installArgs, timeoutMs, options.signal, installerEnv)
-  if (installRes.exitCode !== 0) {
-    const hint = profile === 'full'
-      ? ' (Tip: retry with profile="core" for lightweight packages first, install `uv` for faster wheel installs, or increase timeoutSeconds)'
-      : ''
-    throw new PluginError('PYTHON_BOOTSTRAP_FAILED', `${formatCommandFailure('Failed to install Python dependencies', installRes)}${hint}`)
+  const installSteps = buildPythonInstallPlan({
+    installer: 'pip',
+    profile,
+    cuda: cudaEnabled,
+    pipCacheDir,
+    reqPath,
+  })
+  for (const installArgs of installSteps) {
+    const installRes = await runBoundedCommand(venvPython, installArgs, timeoutMs, options.signal, installerEnv)
+    if (installRes.exitCode !== 0) {
+      const hint = profile === 'core'
+        ? ''
+        : ' (Tip: retry with profile="core" for lightweight packages first, install `uv` for faster wheel installs, or increase timeoutSeconds)'
+      throw new PluginError('PYTHON_BOOTSTRAP_FAILED', `${formatCommandFailure('Failed to install Python dependencies', installRes)}${hint}`)
+    }
   }
 
   const probe = probePython(venvPython, options.pluginRoot, { profile })
-  return { ...probe, source: 'workspace-venv', reused: false, installer: 'pip' }
+  return finalizeProbe(probe, 'workspace-venv', false, 'pip')
 }
 
 async function tryBootstrapWithUv(options: {
@@ -561,7 +672,9 @@ async function tryBootstrapWithUv(options: {
   venvPython: string
   baseExec: string
   reqPath: string
-  profile: 'core' | 'full'
+  profile: PythonBootstrapProfile
+  cuda: boolean
+  pipCacheDir: string
   timeoutMs: number
   signal?: AbortSignal
   extraEnv: NodeJS.ProcessEnv
@@ -579,12 +692,19 @@ async function tryBootstrapWithUv(options: {
     }
   }
 
-  const installArgs = options.profile === 'full' && existsSync(options.reqPath)
-    ? ['pip', 'install', '--python', options.venvPython, '-r', options.reqPath]
-    : ['pip', 'install', '--python', options.venvPython, ...(options.profile === 'full' ? FULL_PYTHON_PACKAGES : CORE_PYTHON_PACKAGES)]
-
-  const installRes = await runBoundedCommand('uv', installArgs, options.timeoutMs, options.signal, options.extraEnv)
-  return installRes.exitCode === 0
+  const steps = buildPythonInstallPlan({
+    installer: 'uv',
+    profile: options.profile,
+    cuda: options.cuda,
+    pipCacheDir: options.pipCacheDir,
+    venvPython: options.venvPython,
+    reqPath: options.reqPath,
+  })
+  for (const installArgs of steps) {
+    const installRes = await runBoundedCommand('uv', installArgs, options.timeoutMs, options.signal, options.extraEnv)
+    if (installRes.exitCode !== 0) return false
+  }
+  return true
 }
 
 function isCommandAvailable(executable: string, args: readonly string[]): boolean {

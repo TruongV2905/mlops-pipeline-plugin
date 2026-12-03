@@ -119,14 +119,14 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: "bootstrap_python_env",
     description:
-      "Reuse an already-ready Python environment (workspace .venv, plugin .venv, or configured py) or create workspace .venv and install Python dependencies with bounded timeout (use profile='core' for fast setup without PyTorch/Ultralytics, or 'full' for training).",
+      "Reuse an already-ready Python environment (workspace .venv, plugin .venv, or configured py) or create workspace .venv and install Python dependencies with bounded timeout (use profile='core' for lightweight packages, 'full' for Ultralytics with GPU-aware CUDA detection, or 'gpu' to require CUDA PyTorch wheels).",
     script: "@core",
     action: "bootstrap_python_env",
     scope: "bootstrap",
     inputSchema: object(
       {
         confirm: boolean,
-        profile: { type: "string", enum: ["core", "full"] },
+        profile: { type: "string", enum: ["core", "full", "gpu"] },
         timeoutSeconds: integer(30, 1800),
         reuseExisting: boolean,
         force: boolean,

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, rename, stat, unlink } from 'node:fs/promises'
 import path from 'node:path'
 import { SCHEMA_VERSION, type JsonObject, type ToolDefinition, type ToolExecutionResult, type ToolInvocation } from './contracts.js'
 import { ApprovalGate, hashApprovalConfig } from '../guardrails/approval_gate.js'
@@ -116,6 +116,7 @@ export class ToolRegistry {
                   reason: 'Exact version-aware vision cache hit',
                   imageSha256,
                 })
+                const cachedRouting = await this.routeCachedVisionImage(workspace, String(input.imagePath), hit.decision)
                 const cachedData: JsonObject = {
                   tool: definition.name,
                   decision: hit.decision,
@@ -123,6 +124,7 @@ export class ToolRegistry {
                   confidence: hit.confidence,
                   source: hit.source,
                   ...(hit.model ? { model: hit.model } : {}),
+                  ...cachedRouting,
                   cacheHit: true,
                   durationMs: Date.now() - started,
                 }
@@ -206,6 +208,42 @@ export class ToolRegistry {
       this.events.emit(type, identity, { tool: invocation.tool, code: normalized.code, message: redactText(normalized.message) })
       throw normalized
     }
+  }
+
+  private async routeCachedVisionImage(
+    workspace: Awaited<ReturnType<WorkspaceRegistry['resolve']>>,
+    imagePath: string,
+    decision: 'KEPT' | 'REJECTED',
+  ): Promise<JsonObject> {
+    if (decision !== 'REJECTED') return {}
+    try {
+      const info = await stat(imagePath)
+      if (!info.isFile()) return {}
+    } catch {
+      return {}
+    }
+    const resolvedImage = path.resolve(imagePath)
+    const imagesRoot = workspace.config.paths.images
+    const processedDir = (await this.workspaces.guard(workspace.id, path.join(imagesRoot, 'processed'), 'read')).absolutePath
+    const rejectedDir = (await this.workspaces.guard(workspace.id, path.join(imagesRoot, 'rejected'), 'write')).absolutePath
+    const borderlineDir = (await this.workspaces.guard(workspace.id, path.join(imagesRoot, 'borderline'), 'read')).absolutePath
+    if (isWithinDir(resolvedImage, rejectedDir)) {
+      return { routedPath: resolvedImage, routedAction: 'already_in_rejected' }
+    }
+    await mkdir(rejectedDir, { recursive: true })
+    const target = (await this.workspaces.guard(workspace.id, path.join(imagesRoot, 'rejected', path.basename(resolvedImage)), 'write')).absolutePath
+    if (isWithinDir(resolvedImage, processedDir) || isWithinDir(resolvedImage, borderlineDir)) {
+      try {
+        await rename(resolvedImage, target)
+      } catch (error) {
+        if (!(error instanceof Error) || !('code' in error) || error.code !== 'EXDEV') throw error
+        await copyFile(resolvedImage, target)
+        await unlink(resolvedImage)
+      }
+      return { routedPath: target, routedAction: 'moved' }
+    }
+    await copyFile(resolvedImage, target)
+    return { routedPath: target, routedAction: 'copied' }
   }
 
   private async enforceToolPreconditions(
@@ -436,6 +474,11 @@ async function preparePythonRuntimeEnvironment(workspaceRoot: string, workspaceE
     YOLO_CONFIG_DIR: ultralyticsDir,
     MLOPS_SERIAL_DATASET_SCAN: '1',
   }
+}
+
+function isWithinDir(candidate: string, parent: string): boolean {
+  const rel = path.relative(path.resolve(parent), path.resolve(candidate))
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
 }
 
 async function sha256FileIfPresent(filePath: string): Promise<string | undefined> {

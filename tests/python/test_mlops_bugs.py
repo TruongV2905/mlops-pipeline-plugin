@@ -9,11 +9,13 @@ TOOLS = Path(__file__).resolve().parents[2] / "tools"
 sys.path.insert(0, str(TOOLS))
 
 from audit_dataset import audit, compare_classes, issue, resolve_images  # noqa: E402
-from common import resolve_under_root  # noqa: E402
+from common import _SerialPool, resolve_under_root  # noqa: E402
 from evaluate_model import checksum_tree  # noqa: E402
 from generate_report import generate  # noqa: E402
+from process_images import process as process_image  # noqa: E402
 from roboflow_manager import export_yolo, generate_version, normalize_data_yaml  # noqa: E402
 from train_yolo import stop  # noqa: E402
+from vision_triage import triage  # noqa: E402
 
 
 class DatasetPathTests(unittest.TestCase):
@@ -35,6 +37,68 @@ class DatasetPathTests(unittest.TestCase):
             (images / "one.jpg").write_bytes(b"one")
             (images / "two.png").write_bytes(b"two")
             self.assertEqual(len(resolve_images(root, "../train/images")), 2)
+
+    def test_process_images_reuses_existing_output_for_renamed_identical_image(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            incoming = root / "images" / "incoming"
+            processed = root / "images" / "processed"
+            incoming.mkdir(parents=True)
+            first_src = incoming / "original_name.png"
+            Image.new("RGB", (16, 16), "green").save(first_src)
+            renamed_src = incoming / "renamed_copy.png"
+            renamed_src.write_bytes(first_src.read_bytes())
+
+            first = process_image({}, {"workspaceRoot": str(root), "imagePath": "images/incoming/original_name.png", "destinationDir": "images/processed"})
+            second = process_image({}, {"workspaceRoot": str(root), "imagePath": "images/incoming/renamed_copy.png", "destinationDir": "images/processed"})
+            self.assertFalse(first["reused"])
+            self.assertTrue(second["reused"])
+            self.assertEqual(second["processedPath"], first["processedPath"])
+            self.assertEqual(len(list(processed.glob("*.jpg"))), 1)
+
+    def test_vision_triage_routes_rejected_and_borderline_images(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            incoming = root / "images" / "incoming"
+            processed = root / "images" / "processed"
+            borderline = root / "images" / "borderline"
+            rejected = root / "images" / "rejected"
+            incoming.mkdir(parents=True)
+            processed.mkdir(parents=True)
+
+            tiny_processed = processed / "tiny.jpg"
+            Image.new("RGB", (32, 32), "white").save(tiny_processed)
+            manual_processed = processed / "ambiguous.jpg"
+            Image.new("RGB", (256, 256), "gray").save(manual_processed)
+            tiny_incoming = incoming / "tiny_orig.jpg"
+            Image.new("RGB", (32, 32), "white").save(tiny_incoming)
+
+            cfg = {"paths": {"images": "images"}}
+            rej_res = triage({}, {"workspaceRoot": str(root), "workspaceConfig": cfg, "imagePath": "images/processed/tiny.jpg", "provider": "local_rule", "context": {}})
+            self.assertEqual(rej_res["decision"], "REJECTED")
+            self.assertEqual(rej_res["routedAction"], "moved")
+            self.assertFalse(tiny_processed.exists())
+            self.assertTrue((rejected / "tiny.jpg").is_file())
+
+            bor_res = triage({}, {"workspaceRoot": str(root), "workspaceConfig": cfg, "imagePath": "images/processed/ambiguous.jpg", "provider": "manual", "context": {}})
+            self.assertEqual(bor_res["decision"], "BORDERLINE")
+            self.assertEqual(bor_res["routedAction"], "moved")
+            self.assertFalse(manual_processed.exists())
+            self.assertTrue((borderline / "ambiguous.jpg").is_file())
+
+            inc_res = triage({}, {"workspaceRoot": str(root), "workspaceConfig": cfg, "imagePath": "images/incoming/tiny_orig.jpg", "provider": "local_rule", "context": {}})
+            self.assertEqual(inc_res["decision"], "REJECTED")
+            self.assertEqual(inc_res["routedAction"], "copied")
+            self.assertTrue(tiny_incoming.is_file())
+            self.assertTrue((rejected / "tiny_orig.jpg").is_file())
 
 
 class ClassComparisonTests(unittest.TestCase):
@@ -185,6 +249,13 @@ class TrainingLifecycleTests(unittest.TestCase):
             result = stop({"runId": "r1"}, {"workspaceRoot": str(root), "workspaceConfig": {"paths": {"runs": "runs"}}})
             self.assertEqual(result["status"], "NOOP")
             self.assertFalse(result["confirmedStopped"])
+
+    def test_serial_pool_supports_positional_and_keyword_arguments(self):
+        with _SerialPool(4) as pool:
+            self.assertEqual(list(pool.imap(lambda x: x + 1, [1, 2, 3], chunksize=2)), [2, 3, 4])
+            self.assertEqual(list(pool.imap(func=lambda x: x * 2, iterable=[1, 2, 3])), [2, 4, 6])
+            self.assertEqual(list(pool.imap_unordered(function=lambda x: x - 1, iterable=[3, 4])), [2, 3])
+            self.assertEqual(pool.map(func=lambda x: x + 10, iterable=[1, 2]), [11, 12])
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { mountDshTools, type DshContext } from '../../src/adapters/dsh.js'
 import { bootstrapPythonVirtualEnv, Config, getOnboardingStatus, hasRequiredProfileModules, listDiscoveredWorkspaces, resolvePythonExecutableInfo, runBoundedCommand } from '../../src/index.js'
+import { buildPythonInstallPlan, CUDA_TORCH_INDEX_URL, CUDA_TORCH_PACKAGES, extractProbeWarnings } from '../../src/bootstrap.js'
 import { GuardrailError, ValidationError } from '../../src/errors.js'
 import { createWorkspace } from '../helpers.js'
 
@@ -200,8 +201,37 @@ test('hasRequiredProfileModules distinguishes core vs full requirements', () => 
   assert.equal(hasRequiredProfileModules(coreOnly, 'core'), true)
   assert.equal(hasRequiredProfileModules(coreOnly, 'full'), false)
   assert.equal(hasRequiredProfileModules({ ...coreOnly, modules: { ...coreOnly.modules, ultralytics: true } }, 'full'), true)
+  assert.equal(hasRequiredProfileModules({ ...coreOnly, modules: { ...coreOnly.modules, ultralytics: true }, torch: { installed: true, cudaBuild: null, cudaAvailable: false } }, 'gpu'), false)
+  assert.equal(hasRequiredProfileModules({ ...coreOnly, modules: { ...coreOnly.modules, ultralytics: true }, torch: { installed: true, cudaBuild: '13.0', cudaAvailable: true } }, 'gpu'), true)
   assert.equal(hasRequiredProfileModules({ ...coreOnly, supportedPython: false }, 'core'), false)
   assert.equal(hasRequiredProfileModules(undefined, 'core'), false)
+})
+
+test('buildPythonInstallPlan pins CUDA torch and torchvision before ultralytics for GPU profiles', () => {
+  const pipGpuPlan = buildPythonInstallPlan({
+    installer: 'pip',
+    profile: 'gpu',
+    cuda: true,
+    pipCacheDir: 'C:\\cache',
+  })
+  assert.equal(pipGpuPlan.length, 2)
+  assert.ok(pipGpuPlan[0]?.includes(CUDA_TORCH_INDEX_URL))
+  for (const pkg of CUDA_TORCH_PACKAGES) assert.ok(pipGpuPlan[0]?.includes(pkg))
+  assert.ok(pipGpuPlan[1]?.includes('ultralytics==8.4.224'))
+
+  const uvGpuPlan = buildPythonInstallPlan({
+    installer: 'uv',
+    profile: 'full',
+    cuda: true,
+    pipCacheDir: 'C:\\cache',
+    venvPython: 'C:\\ws\\.venv\\Scripts\\python.exe',
+  })
+  assert.equal(uvGpuPlan.length, 2)
+  assert.ok(uvGpuPlan[0]?.includes(CUDA_TORCH_INDEX_URL))
+  assert.ok(uvGpuPlan[1]?.includes('ultralytics==8.4.224'))
+
+  const cpuWarnings = extractProbeWarnings({ torch: { installed: true, cudaBuild: null, cudaAvailable: false } }, 'full')
+  assert.deepEqual(cpuWarnings, ['cpu_torch_detected'])
 })
 
 test('onboarding health check receives workspace env and core profile', async () => {
@@ -277,6 +307,7 @@ test('bootstrapPythonVirtualEnv reuses an already-ready Python environment witho
       pluginRoot,
       workspaceRoot,
       profile: 'full',
+      cuda: false,
     })
     assert.equal(result.available, true)
     assert.equal(result.reused, true)

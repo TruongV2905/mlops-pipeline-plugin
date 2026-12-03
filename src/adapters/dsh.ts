@@ -337,7 +337,7 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
               if (args.confirm !== true) {
                 throw new ValidationError('confirm must be true to create .venv and install Python dependencies')
               }
-              const profile = args.profile === 'core' ? 'core' : 'full'
+              const profile = args.profile === 'core' ? 'core' : args.profile === 'gpu' ? 'gpu' : 'full'
               const timeoutMs = typeof args.timeoutSeconds === 'number'
                 ? args.timeoutSeconds * 1000
                 : definition.timeoutMs

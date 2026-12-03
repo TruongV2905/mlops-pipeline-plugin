@@ -143,7 +143,6 @@ class _SerialPool:
 
     def __init__(self, processes: int | None = None, *_args, **_kwargs):
         self.processes = processes
-        pass
 
     def __enter__(self):
         return self
@@ -151,14 +150,32 @@ class _SerialPool:
     def __exit__(self, _exc_type, _exc, _traceback):
         return False
 
-    def imap(self, function, iterable):
-        return map(function, iterable)
+    def imap(self, func=None, iterable=None, *args, **kwargs):
+        fn, items = self._resolve_map_args(func, iterable, args, kwargs)
+        return map(fn, items)
 
-    def imap_unordered(self, function, iterable):
-        return map(function, iterable)
+    def imap_unordered(self, func=None, iterable=None, *args, **kwargs):
+        fn, items = self._resolve_map_args(func, iterable, args, kwargs)
+        return map(fn, items)
 
-    def map(self, function, iterable):
-        return list(map(function, iterable))
+    def map(self, func=None, iterable=None, *args, **kwargs):
+        fn, items = self._resolve_map_args(func, iterable, args, kwargs)
+        return list(map(fn, items))
+
+    @staticmethod
+    def _resolve_map_args(func, iterable, args, kwargs):
+        fn = func or kwargs.get("func") or kwargs.get("function")
+        if fn is None:
+            raise TypeError("_SerialPool missing callable argument ('func'/'function')")
+        items = iterable
+        if items is None:
+            if "iterable" in kwargs:
+                items = kwargs["iterable"]
+            elif args:
+                items = args[0]
+            else:
+                raise TypeError("_SerialPool missing 'iterable' argument")
+        return fn, items
 
     def close(self):
         pass
