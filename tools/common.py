@@ -187,6 +187,14 @@ class _SerialPool:
         pass
 
 
+def _noop_save_dataset_cache_file(*args, **kwargs) -> None:
+    """Skip writing *.cache to read-only datasets while keeping Ultralytics's in-memory contract."""
+    cache = kwargs.get("x") if "x" in kwargs else (args[2] if len(args) > 2 else None)
+    version = kwargs.get("version") if "version" in kwargs else (args[3] if len(args) > 3 else None)
+    if isinstance(cache, dict) and version is not None:
+        cache["version"] = version
+
+
 def configure_ultralytics_for_sandbox(read_only_dataset: bool = False) -> bool:
     """Avoid named-pipe label scans and optional cache writes in restricted hosts.
 
@@ -206,7 +214,7 @@ def configure_ultralytics_for_sandbox(read_only_dataset: bool = False) -> bool:
     if enabled in ("1", "true", "yes", "on"):
         dataset_module.ThreadPool = _SerialPool
     if read_only_dataset and hasattr(dataset_module, "save_dataset_cache_file"):
-        dataset_module.save_dataset_cache_file = lambda *_args, **_kwargs: None
+        dataset_module.save_dataset_cache_file = _noop_save_dataset_cache_file
     return True
 
 

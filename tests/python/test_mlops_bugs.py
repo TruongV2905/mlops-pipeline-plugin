@@ -11,7 +11,7 @@ TOOLS = Path(__file__).resolve().parents[2] / "tools"
 sys.path.insert(0, str(TOOLS))
 
 from audit_dataset import audit, compare_classes, issue, resolve_images  # noqa: E402
-from common import ToolError, _SerialPool, resolve_under_root  # noqa: E402
+from common import ToolError, _SerialPool, _noop_save_dataset_cache_file, resolve_under_root  # noqa: E402
 from evaluate_model import checksum_tree, validate_eval_config  # noqa: E402
 from drive_manager import download_batch, upload_batch  # noqa: E402
 from generate_report import generate  # noqa: E402
@@ -420,6 +420,14 @@ class ExportTests(unittest.TestCase):
 
 
 class GoldenSetTests(unittest.TestCase):
+    def test_noop_cache_writer_sets_version_without_mutating_disk(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cache_path = Path(temp) / "labels.cache"
+            cache_dict = {"results": (1, 0, 0, 0, 1)}
+            _noop_save_dataset_cache_file("val: ", cache_path, cache_dict, "1.0.3")
+            self.assertEqual(cache_dict.pop("version"), "1.0.3")
+            self.assertFalse(cache_path.exists())
+
     def test_checksum_ignores_ultralytics_cache_files(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
