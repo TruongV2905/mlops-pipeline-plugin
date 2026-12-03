@@ -124,11 +124,19 @@ def read_stderr(request, data):
 def propose_heal(data):
     attempts = int(data["attempts"]); old = dict(data["oldConfig"])
     if attempts >= 2: raise ToolError("RETRY_LIMIT_REACHED", "At most two retry attempts are allowed")
-    if data["errorCode"] != "CUDA_OOM": raise ToolError("UNSUPPORTED_RETRY_ERROR", "Only CUDA_OOM has a deterministic healing policy")
-    batch = int(old.get("batch", 0)); new_batch = max(2, batch // 2)
-    if new_batch >= batch and int(old.get("workers", 0)) == 0: raise ToolError("NO_USEFUL_HEALING_CHANGE", "No useful bounded config change remains")
-    healed = {**old, "batch": new_batch, "workers": 0}
-    return {"source": "deterministic-policy", "supported": True, "newConfig": healed, "reason": "CUDA OOM: halve batch to a minimum of 2 and set workers=0", "nextAttempt": attempts + 1, "approvalRequired": True}
+    error_code = data["errorCode"]
+    if error_code == "CUDA_OOM":
+        batch = int(old.get("batch", 0)); new_batch = max(2, batch // 2)
+        if new_batch >= batch and int(old.get("workers", 0)) == 0: raise ToolError("NO_USEFUL_HEALING_CHANGE", "No useful bounded config change remains")
+        healed = {**old, "batch": new_batch, "workers": 0}
+        return {"source": "deterministic-policy", "supported": True, "newConfig": healed, "reason": "CUDA OOM: halve batch to a minimum of 2 and set workers=0", "nextAttempt": attempts + 1, "approvalRequired": True}
+    if error_code == "TEMP_DIR_MISSING":
+        return {"source": "deterministic-policy", "supported": True, "newConfig": old, "runtimeRecovery": "WORKSPACE_RUNTIME_DIRS_RECREATED", "reason": "Retry with plugin-managed workspace temp and matplotlib directories", "nextAttempt": attempts + 1, "approvalRequired": True}
+    if error_code == "SANDBOX_DATASET_SCAN_FAILED":
+        return {"source": "deterministic-policy", "supported": True, "newConfig": {**old, "workers": 0}, "runtimeRecovery": "SERIAL_DATASET_SCAN", "reason": "Retry with the sandbox-safe serial Ultralytics label scanner", "nextAttempt": attempts + 1, "approvalRequired": True}
+    if error_code == "NMS_CUDA_MISMATCH":
+        return {"source": "deterministic-policy", "supported": False, "requiredAction": "bootstrap_python_env", "bootstrapProfile": "gpu", "reason": "Reinstall the pinned matching CUDA torch/torchvision pair before requesting a fresh training approval", "approvalRequired": False}
+    raise ToolError("UNSUPPORTED_RETRY_ERROR", f"No deterministic healing policy exists for {error_code}")
 
 
 def validate_config(config, limits):

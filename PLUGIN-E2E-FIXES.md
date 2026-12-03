@@ -397,3 +397,67 @@ OK
 Lưu ý khi chạy **trong** sandbox: 9 test lỗi `PermissionError` ở teardown `tempfile`
 (`C:\Users\truon\AppData\Local\Temp\dsh-*`) — đây là giới hạn sandbox (mục 2.2), không phải lỗi code.
 Muốn test trong DSH phải đặt `TMP/TEMP/TMPDIR` vào workspace và chạy với quyền đủ.
+
+---
+
+## 8. Xác nhận bản build 15:30 (sau khi cài lại + restart DSH) — TẤT CẢ ĐÃ VÁ
+
+Bản đang chạy: `tools/common.py`, `dist/src/orchestrator.js`, `dist/src/bootstrap.js` đều mtime
+**2026-12-03 15:30**. (Lưu ý: `package.json` vẫn `1.0.1` — nên bump version để phân biệt bản build.)
+
+| Lỗi | Trạng thái | Bằng chứng thật |
+|---|---|---|
+| §7.2 `_SerialPool.imap(func=…)` | **ĐÃ VÁ** | `common.py:153/157/161` nhận `func=, iterable=, *args, **kwargs`; repro trả `[2,4,6]`, `[1.0,2.0]`, `['1','2']`; `test_serial_pool_supports_positional_and_keyword_arguments` ok |
+| §7.3.1 bootstrap torch CUDA | **ĐÃ VÁ** | `bootstrap.js:25` `CUDA_TORCH_INDEX_URL='https://download.pytorch.org/whl/cu130'`, `:26` `CUDA_TORCH_PACKAGES=['torch==2.14.1','torchvision==0.29.1']`, `:403` `shouldInstallCuda = profile==='gpu' \|\| (profile==='full' && cuda)` |
+| §7.3.2 validate không làm run FAILED | **ĐÃ VÁ** | `orchestrator.js` `RECOVERABLE_TRAINING_ERRORS` có thêm `TRAIN_CONFIG_INVALID`, `TRAIN_LIMIT_EXCEEDED`, `MODEL_WEIGHTS_MISSING`, `GOLDEN_SET_TRAINING_FORBIDDEN`, `CPU_TRAINING_DISALLOWED` |
+
+### 8.1 E2E trên dataset NGUỘI — run `e2e-07`
+
+Đã xoá `datasets/v5/{train,val}/labels.cache` trước khi train để buộc phải đi qua `_SerialPool`:
+
+```
+audit_dataset(datasets/v5)                -> passed:true, findings:0
+start_training (3 epoch, GPU)             -> COMPLETED, mAP50 0.2721, best.pt 19.173.786 B
+labels.cache được tạo lại lúc 15:34:08    -> train 8.127 B, val 2.423 B
+eval baseline (reishi best.pt)            -> map50 0.66132
+eval candidate (runs/e2e-07/.../best.pt)  -> map50 0.17248
+compare_models                            -> KEEP_BASELINE, delta.map50=-0.4888425380999638
+generate_report                           -> reports/e2e-07/e2e-07-evaluation.{json,md}
+                                          -> sha256 0a9af066… / f6f325ee…
+transition                                -> e2e-07 COMPLETED/SUCCEEDED
+```
+
+`models/production/` vẫn rỗng, `productionChanged:false`.
+
+### 8.2 Vòng phục hồi khi config sai — run `t3v2`
+
+```
+start_training(config.foo=1)  -> ERROR TRAIN_CONFIG_INVALID: Unknown training config keys: ['foo']
+runs.t3v2                     -> WAITING_TRAIN_APPROVAL / WAITING   (KHÔNG còn FAILED)
+approve lại + start_training  -> COMPLETED, mAP50 0.2721
+```
+
+### 8.3 `stop_training` trên run đã xong (bản mới)
+
+```
+stop_training(e2e-07) -> {"status":"NOOP","reason":"TRAINING_ALREADY_FINISHED","confirmedStopped":false}
+```
+
+### 8.4 Test suite
+
+```
+Ran 17 tests in 0.841s
+OK
+```
+
+(17 test, có thêm `test_serial_pool_supports_positional_and_keyword_arguments`,
+`test_audit_auto_detects_configured_golden_leakage`, `test_generate_version_reads_mapping_response_id`,
+`test_normalize_data_yaml_is_idempotent_and_keeps_original`.)
+
+### 8.5 Kết luận
+
+Cả 3 việc trong §7.5 đã đóng; không còn lỗi nào chặn E2E. Việc còn lại chỉ là vận hành:
+bump `package.json` version, và (khuyến nghị) nuôi thêm dữ liệu cho `fruiting` / `primordium`
+vì recall 2 class này đang dưới 0.65 (0.333 / 0.479) — theo policy là **đề xuất rà soát dữ liệu**,
+không phải retrain.
+

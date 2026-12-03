@@ -336,7 +336,7 @@ Host phải giữ `agent` là identity đáng tin cậy. Không copy giá trị 
 Cloud mode bổ sung:
 
 1. `drive_list` hoặc `DriveWatcher` phát hiện file mới.
-2. `drive_download` tải vào path đã guard.
+2. `drive_download` tải vào path đã guard; dùng `fileIds[]` + `destinations[]` để tải song song thay vì gọi từng ảnh.
 3. `vision_triage` có thể dùng Gemini với JSON response được validate.
 4. `roboflow_upload` upload batch và lưu mapping SHA/remote ID.
 5. `verify_batch` xác minh trạng thái annotation và evidence.
@@ -363,8 +363,8 @@ User click hoặc thông báo ngoài hệ thống không thay thế evidence. N�
 | --- | --- | --- | --- |
 | `scan_images` | `source`, `stableSeconds?` | Không | Tính SHA-256, bỏ file chưa ổn định |
 | `drive_list` | `folderId`, `pageToken?` | Không | Có pagination |
-| `drive_download` | `fileId`, `destination` | Không | Destination phải trong workspace |
-| `drive_upload` | `source`, `folderId` | Không | Source phải trong workspace |
+| `drive_download` | Một file: `fileId`, `destination`; batch: `fileIds[]`, `destinations[]`, `concurrency?` | Không | Mọi destination phải trong workspace; batch tối đa 256 file, concurrency mặc định 8, tối đa 16 |
+| `drive_upload` | Một file: `source`, `folderId`; batch: `sources[]`, `folderId`, `concurrency?` | Không | Mọi source phải trong workspace; batch tối đa 256 file, concurrency mặc định 8, tối đa 16 |
 | `process_images` | `imagePath`, `destinationDir`, `maxPixels?` | Không | Giữ original, tạo JPG |
 | `vision_triage` | `imagePath`, `provider`, `context` | Không | Provider: Gemini/local/manual |
 | `roboflow_upload` | `imagePaths`, `batchId` | Không | Dedup theo identity khi có thể |

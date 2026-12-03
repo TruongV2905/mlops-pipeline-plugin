@@ -33,13 +33,14 @@ flowchart LR
 1. `mlops_onboarding_status()` — kiểm tra `workspaceRoot`, Python readiness, workspaces đã có, và `activeRole`.
 2. Nếu `status === "NEEDS_WORKSPACE_ROOT"`: gọi `configure_workspace_root({ workspaceRoot })`.
 3. Nếu chưa có workspace: gọi `init_workspace({ workspaceId, domain, classes, mode, ... })` để tạo cấu trúc thư mục, `config.yaml`, `AGENTS.md`, và `.env`.
-4. Nếu Python chưa đủ gói: gọi `bootstrap_python_env({ confirm: true, profile: "core" | "full" })`.
+4. Nếu Python chưa đủ gói: gọi `bootstrap_python_env({ confirm: true, profile: "core" | "full" | "gpu" })`.
    - Mặc định `reuseExisting: true`: tự tái sử dụng `<workspaceRoot>/.venv`, `PYTHON_EXECUTABLE`, `<pluginRoot>/.venv`, hoặc `py` nếu đã đủ gói cho `profile` (tránh tải lại PyTorch/Ultralytics).
+   - `full` tự phát hiện NVIDIA GPU: nếu có, bootstrap cài cặp CUDA `torch`/`torchvision` đã pin trước Ultralytics; `gpu` bắt buộc môi trường sau cài phải có CUDA khả dụng.
 5. `create_run({ workspaceId, runId? })` — khởi tạo run ở stage `DISCOVERED`.
 
 ### Bước 2 — Data (`data-agent`, hoặc `all`)
 - Local mode: `scan_images` → `process_images` → `vision_triage` (`provider: "auto" | "local_rule" | "manual" | "gemini"`) → chuẩn bị YOLO dataset → `audit_dataset`.
-- Cloud mode bổ sung: `drive_list` / `drive_download` → `roboflow_upload` → `verify_batch` → xin CLI `approve --action dataset-version` → `generate_version` → `export_yolo` → `audit_dataset`.
+- Cloud mode bổ sung: `drive_list` / `drive_download` → `roboflow_upload` → `verify_batch` → xin CLI `approve --action dataset-version` → `generate_version` → `export_yolo` → `audit_dataset`. Khi có nhiều ảnh, gọi một lần với `fileIds[]` + `destinations[]` (hoặc upload bằng `sources[]`) để chạy song song; không lặp một tool call cho từng ảnh.
 - **Gate bắt buộc:** `audit_dataset` phải trả `passed: true` và được lưu vào SQLite trước khi chuyển sang `WAITING_TRAIN_APPROVAL` và trước khi `start_training` được phép chạy.
 
 ### Bước 3 — Training (`trainer-agent`, hoặc `all`)
@@ -71,5 +72,6 @@ flowchart LR
 
 - Core tự tạo `<workspace>/.runtime/{tmp,matplotlib,ultralytics}` và inject các biến temp/config cho mọi Python child; không cấu hình tay các path này trong `.env`.
 - Ultralytics label scan dùng pool serial trong sandbox để tránh lỗi named-pipe. Dataset cache train vẫn có thể nằm trong dataset; evaluation tắt cache writer để không mutate Golden Test Set.
-- `probe_hardware` phân biệt GPU vật lý với CUDA khả dụng trong PyTorch. `TORCH_CPU_ONLY` nghĩa là cần cài lại cặp `torch`/`torchvision` CUDA tương thích trước khi train GPU; `bootstrap_python_env(profile="full")` không được hiểu là cam kết CUDA đã sẵn sàng.
+- `probe_hardware` phân biệt GPU vật lý với CUDA khả dụng trong PyTorch. `TORCH_CPU_ONLY` nghĩa là cần gọi `bootstrap_python_env(profile="gpu", force=true)` để cài lại cặp `torch`/`torchvision` CUDA tương thích trước khi train GPU. Profile `full` tự chọn CUDA khi phát hiện NVIDIA GPU, còn `gpu` kiểm tra bắt buộc CUDA thực sự khả dụng.
 - Luôn chạy `probe_hardware` trước approval training và chỉ dùng GPU khi `cudaAvailable: true`.
+- Lỗi validate/config trước khi train hoặc lỗi môi trường có thể phục hồi sẽ đưa run về `WAITING_TRAIN_APPROVAL`, không làm run `FAILED`; mọi lần thử lại vẫn cần approval mới.

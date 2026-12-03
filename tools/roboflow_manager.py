@@ -119,6 +119,10 @@ def generate_version(project, data):
 
 
 def export_yolo(project, data):
+    version_value, canonical_version_id = normalize_version_id(
+        data["versionId"],
+        ((data.get("workspaceConfig") or {}).get("roboflow") or {}).get("projectId"),
+    )
     destination = guard_path(data["workspaceRoot"], data["destination"], mutation=True)
     if destination.exists():
         if not destination.is_dir() or any(destination.iterdir()):
@@ -126,7 +130,6 @@ def export_yolo(project, data):
         destination.rmdir()
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.partial")
-    version_value = int(data["versionId"]) if str(data["versionId"]).isdigit() else data["versionId"]
     try:
         project.version(version_value).download("yolov11", location=str(staging), overwrite=True)
         yaml_path = normalize_data_yaml(staging)
@@ -139,9 +142,26 @@ def export_yolo(project, data):
         raise ToolError("ROBOFLOW_EXPORT_FAILED", "Roboflow YOLO export failed", {"error": str(exc)}) from exc
     final_yaml = destination / yaml_path.relative_to(staging)
     return {
-        "source": "roboflow-python-sdk", "versionId": str(data["versionId"]),
+        "source": "roboflow-python-sdk", "versionId": canonical_version_id,
         "exportPath": str(destination), "dataYaml": str(final_yaml), "datasetLocation": str(destination),
     }
+
+
+def normalize_version_id(raw_version_id, configured_project_id=None):
+    raw = str(raw_version_id).strip().strip("/")
+    parts = raw.split("/")
+    if len(parts) == 1:
+        version = parts[0]
+    elif len(parts) == 2:
+        project_id, version = parts
+        if configured_project_id and project_id != str(configured_project_id):
+            raise ToolError("ROBOFLOW_VERSION_ID_INVALID", "Roboflow version project does not match workspace configuration")
+    else:
+        raise ToolError("ROBOFLOW_VERSION_ID_INVALID", "Roboflow versionId must be a positive version number or <project>/<version>")
+    if not version.isdigit() or int(version) < 1:
+        raise ToolError("ROBOFLOW_VERSION_ID_INVALID", "Roboflow versionId must end with a positive numeric version")
+    canonical = str(int(version))
+    return int(canonical), canonical
 
 
 def normalize_data_yaml(root: Path) -> Path:

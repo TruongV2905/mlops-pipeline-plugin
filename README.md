@@ -180,7 +180,7 @@ Nếu host restart trong lúc state là `TRAINING/ACTIVE`, `recoverWorkspace()` 
 
 ## Cloud pipeline
 
-Cloud mode cần credentials test và project ID thật. Drive có pagination, retry hữu hạn và checksum. Gemini dùng structured JSON; lỗi API trả error, không auto-keep. Roboflow upload dùng SHA làm `image_id` để hỗ trợ đối soát. Nếu annotation status không thể xác minh qua API đã kiểm chứng, `verify_batch` yêu cầu evidence JSON local thay vì suy đoán. Dataset version cần approval và evidence; export không overwrite thư mục version cũ.
+Cloud mode cần credentials test và project ID thật. Drive có pagination, retry hữu hạn, checksum và download/upload batch song song (mặc định 8, tối đa 16 worker; tối đa 256 file mỗi call). Gemini dùng structured JSON; lỗi API trả error, không auto-keep. Roboflow upload dùng SHA làm `image_id` để hỗ trợ đối soát. Nếu annotation status không thể xác minh qua API đã kiểm chứng, `verify_batch` yêu cầu evidence JSON local thay vì suy đoán. Dataset version cần approval và evidence; export không overwrite thư mục version cũ.
 
 ## Watchers
 

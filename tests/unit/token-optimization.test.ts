@@ -180,10 +180,27 @@ test('TO-04: 1000-image output is compacted, persisted, and retrievable with wor
   const evalChecksumError = compactToolOutput('eval_golden_set', {
     code: 'INVALID_GOLDEN_SET',
     message: 'Golden manifest checksum does not match the fixed set',
-    details: { actualChecksum: '52eb6088deadbeef' },
+    details: { expected: 'deadbeef', actual: '52eb6088deadbeef', actualChecksum: '52eb6088deadbeef' },
   })
   assert.equal(evalChecksumError.status, 'ERROR')
-  assert.deepEqual(evalChecksumError.summary.details, { actualChecksum: '52eb6088deadbeef' })
+  assert.deepEqual(evalChecksumError.summary.details, {
+    expected: 'deadbeef',
+    actual: '52eb6088deadbeef',
+    actualChecksum: '52eb6088deadbeef',
+  })
+
+  const driveBatch = compactToolOutput('drive_download', {
+    source: 'google-drive-api', mode: 'batch', operation: 'download', complete: false,
+    totalCount: 20, succeededCount: 19, failureCount: 1, concurrency: 8, durationMs: 1200,
+    results: Array.from({ length: 20 }, (_, index) => ({ fileId: `f${index}`, localPath: `images/${index}.jpg` })),
+    failures: [{ index: 3, fileId: 'f3', code: 'DRIVE_DOWNLOAD_FAILED', message: 'failed' }],
+  })
+  assert.equal(driveBatch.summary.totalCount, 20)
+  assert.equal(driveBatch.summary.succeededCount, 19)
+  assert.equal(driveBatch.summary.failureCount, 1)
+  assert.equal((driveBatch.summary.sampleResults as unknown[]).length, 5)
+  assert.equal((driveBatch.summary.sampleFailures as unknown[]).length, 1)
+  assert.equal(driveBatch.truncated, true)
 
   const allDuplicateScan = compactToolOutput('scan_images', {
     source: 'local-filesystem',

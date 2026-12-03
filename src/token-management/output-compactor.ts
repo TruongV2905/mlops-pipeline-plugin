@@ -16,7 +16,7 @@ export function compactToolOutput(
   let truncated = false
   const summary: JsonObject = {}
 
-  const preserveKeys = ['source', 'passed', 'verified', 'complete', 'recommendation', 'reason', 'code', 'message', 'approvalRequired', 'nextAttempt', 'modelRole', 'goldenChecksum', 'versionId', 'exportPath', 'dataYaml', 'candidatePath', 'jsonPath', 'markdownPath', 'processedPath', 'routedPath', 'routedAction', 'nextPageToken', 'confirmedStopped', 'productionChanged', 'cacheHit', 'decision', 'confidence', 'traceId'] as const
+  const preserveKeys = ['source', 'passed', 'verified', 'complete', 'supported', 'recommendation', 'reason', 'code', 'message', 'approvalRequired', 'nextAttempt', 'requiredAction', 'bootstrapProfile', 'runtimeRecovery', 'modelRole', 'goldenChecksum', 'versionId', 'exportPath', 'dataYaml', 'candidatePath', 'jsonPath', 'markdownPath', 'processedPath', 'routedPath', 'routedAction', 'nextPageToken', 'confirmedStopped', 'productionChanged', 'cacheHit', 'decision', 'confidence', 'traceId'] as const
   for (const key of preserveKeys) {
     if (safe[key] !== undefined) summary[key] = safe[key]!
   }
@@ -52,6 +52,15 @@ export function compactToolOutput(
       if (!isObject(item)) return item
       return { fileId: item.fileId ?? null, name: item.name ?? null }
     })
+  } else if (tool === 'drive_download' || tool === 'drive_upload') {
+    for (const key of ['mode', 'operation', 'totalCount', 'succeededCount', 'failureCount', 'concurrency', 'durationMs'] as const) {
+      if (safe[key] !== undefined) summary[key] = safe[key]!
+    }
+    const results = asArray(safe.results)
+    const failures = asArray(safe.failures)
+    if (results.length > 0) summary.sampleResults = results.filter((item) => item !== null).slice(0, MAX_SAMPLE_ITEMS)
+    if (failures.length > 0) summary.sampleFailures = failures.slice(0, MAX_SAMPLE_ITEMS)
+    truncated = results.length > MAX_SAMPLE_ITEMS || failures.length > MAX_SAMPLE_ITEMS
   } else if (tool === 'audit_dataset') {
     if (safe.splitCounts !== undefined) summary.splitCounts = safe.splitCounts
     if (safe.classDistribution !== undefined) summary.classDistribution = safe.classDistribution

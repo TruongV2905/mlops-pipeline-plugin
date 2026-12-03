@@ -9,6 +9,9 @@ from pathlib import Path
 from common import ToolError, configure_ultralytics_for_sandbox, emit, guard_path, run, sha256_file
 
 
+ALLOWED_CONFIG_KEYS = {"imgsz", "batch", "device", "workers", "conf", "iou", "seed"}
+
+
 def evaluate(request, data):
     try:
         from ultralytics import YOLO
@@ -20,12 +23,14 @@ def evaluate(request, data):
     if not golden_yaml.is_file(): raise ToolError("INVALID_GOLDEN_SET", "Golden data.yaml does not exist")
     actual_checksum = checksum_tree(golden_yaml.parent)
     if data["goldenChecksum"] != actual_checksum:
-        raise ToolError("INVALID_GOLDEN_SET", "Golden manifest checksum does not match the fixed set", {"actualChecksum": actual_checksum})
+        raise ToolError(
+            "INVALID_GOLDEN_SET",
+            "Golden manifest checksum does not match the fixed set",
+            {"expected": data["goldenChecksum"], "actual": actual_checksum, "actualChecksum": actual_checksum},
+        )
     configure_ultralytics_for_sandbox(read_only_dataset=True)
     emit(request, "STAGE_PROGRESS", {"stage": "EVALUATING", "modelRole": data["modelRole"], "status": "STARTED"})
-    allowed_keys = {"imgsz", "batch", "device", "workers", "conf", "iou", "seed"}
-    allowed = {key: value for key, value in data["config"].items() if key in allowed_keys}
-    ignored_keys = sorted(set(data["config"]) - allowed_keys)
+    allowed, ignored_keys = validate_eval_config(data["config"])
     eval_run_dir = guard_path(data["workspaceRoot"], str(Path(data["workspaceConfig"]["paths"]["runs"]) / request["runId"]), mutation=True)
     eval_run_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -58,6 +63,25 @@ def evaluate(request, data):
     if final_checksum != actual_checksum:
         raise ToolError("GOLDEN_SET_MUTATED", "Evaluation changed protected Golden Test Set content", {"before": actual_checksum, "after": final_checksum})
     return {"source": "ultralytics-local", "modelRole": data["modelRole"], "modelPath": str(model_path), "modelSha256": sha256_file(model_path), "goldenChecksum": actual_checksum, "metrics": metrics, "ignoredConfigKeys": ignored_keys}
+
+
+def validate_eval_config(config):
+    if not isinstance(config, dict):
+        raise ToolError("EVAL_CONFIG_INVALID", "Evaluation config must be an object")
+    allowed = {key: value for key, value in config.items() if key in ALLOWED_CONFIG_KEYS}
+    ignored_keys = sorted(set(config) - ALLOWED_CONFIG_KEYS)
+    for key in ("imgsz", "batch"):
+        if key in allowed and (isinstance(allowed[key], bool) or not isinstance(allowed[key], int) or allowed[key] < 1):
+            raise ToolError("EVAL_CONFIG_INVALID", f"{key} must be a positive integer")
+    for key in ("workers", "seed"):
+        if key in allowed and (isinstance(allowed[key], bool) or not isinstance(allowed[key], int) or allowed[key] < 0):
+            raise ToolError("EVAL_CONFIG_INVALID", f"{key} must be a non-negative integer")
+    for key in ("conf", "iou"):
+        if key in allowed and (isinstance(allowed[key], bool) or not isinstance(allowed[key], (int, float)) or not 0 <= allowed[key] <= 1):
+            raise ToolError("EVAL_CONFIG_INVALID", f"{key} must be a number between 0 and 1")
+    if "device" in allowed and (isinstance(allowed["device"], bool) or not isinstance(allowed["device"], (str, int))):
+        raise ToolError("EVAL_CONFIG_INVALID", "device must be a string or integer")
+    return allowed, ignored_keys
 
 
 def checksum_tree(root: Path):

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -9,12 +11,13 @@ TOOLS = Path(__file__).resolve().parents[2] / "tools"
 sys.path.insert(0, str(TOOLS))
 
 from audit_dataset import audit, compare_classes, issue, resolve_images  # noqa: E402
-from common import _SerialPool, resolve_under_root  # noqa: E402
-from evaluate_model import checksum_tree  # noqa: E402
+from common import ToolError, _SerialPool, resolve_under_root  # noqa: E402
+from evaluate_model import checksum_tree, validate_eval_config  # noqa: E402
+from drive_manager import download_batch, upload_batch  # noqa: E402
 from generate_report import generate  # noqa: E402
 from process_images import process as process_image  # noqa: E402
-from roboflow_manager import export_yolo, generate_version, normalize_data_yaml  # noqa: E402
-from train_yolo import stop  # noqa: E402
+from roboflow_manager import export_yolo, generate_version, normalize_data_yaml, normalize_version_id  # noqa: E402
+from train_yolo import propose_heal, stop  # noqa: E402
 from vision_triage import triage  # noqa: E402
 
 
@@ -101,6 +104,55 @@ class DatasetPathTests(unittest.TestCase):
             self.assertTrue((rejected / "tiny_orig.jpg").is_file())
 
 
+class DriveBatchTests(unittest.TestCase):
+    def test_download_batch_runs_concurrently_and_preserves_input_order(self):
+        active = 0
+        max_active = 0
+        lock = threading.Lock()
+
+        def worker(_service, data):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            time.sleep(0.03)
+            with lock:
+                active -= 1
+            return {"fileId": data["fileId"], "localPath": data["destination"]}
+
+        result = download_batch({
+            "workspaceRoot": "unused", "fileIds": ["a", "b", "c", "d"],
+            "destinations": ["1.jpg", "2.jpg", "3.jpg", "4.jpg"], "concurrency": 4,
+        }, service_factory=lambda: object(), worker=worker)
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["succeededCount"], 4)
+        self.assertEqual([item["fileId"] for item in result["results"]], ["a", "b", "c", "d"])
+        self.assertGreater(max_active, 1)
+
+    def test_upload_batch_keeps_partial_failures_without_losing_successes(self):
+        def worker(_service, data):
+            if data["source"] == "bad.jpg":
+                raise ToolError("DRIVE_UPLOAD_FAILED", "simulated failure")
+            return {"fileId": f"remote-{data['source']}", "localPath": data["source"]}
+
+        result = upload_batch({
+            "workspaceRoot": "unused", "sources": ["ok.jpg", "bad.jpg", "ok2.jpg"],
+            "folderId": "folder", "concurrency": 3,
+        }, service_factory=lambda: object(), worker=worker)
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["succeededCount"], 2)
+        self.assertEqual(result["failureCount"], 1)
+        self.assertEqual(result["failures"][0]["index"], 1)
+        self.assertIsNone(result["results"][1])
+
+    def test_batch_validation_rejects_mismatched_or_duplicate_paths(self):
+        with self.assertRaises(ToolError) as mismatch:
+            download_batch({"fileIds": ["a", "b"], "destinations": ["one.jpg"]}, service_factory=lambda: object())
+        self.assertEqual(mismatch.exception.code, "DRIVE_BATCH_INVALID")
+        with self.assertRaises(ToolError):
+            upload_batch({"sources": ["same.jpg", "same.jpg"], "folderId": "folder"}, service_factory=lambda: object())
+
+
 class ClassComparisonTests(unittest.TestCase):
     expected = ["primordium", "fruiting", "maturing", "harvest_ready"]
 
@@ -128,6 +180,15 @@ class ClassComparisonTests(unittest.TestCase):
 
 
 class ExportTests(unittest.TestCase):
+    def test_version_reference_is_validated_and_normalized_before_export(self):
+        self.assertEqual(normalize_version_id("ganoderma/7", "ganoderma"), (7, "7"))
+        self.assertEqual(normalize_version_id("007"), (7, "7"))
+        with self.assertRaises(ToolError) as mismatch:
+            normalize_version_id("other/7", "ganoderma")
+        self.assertEqual(mismatch.exception.code, "ROBOFLOW_VERSION_ID_INVALID")
+        with self.assertRaises(ToolError):
+            normalize_version_id("latest")
+
     def test_normalize_data_yaml_is_idempotent_and_keeps_original(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "dataset"
@@ -205,6 +266,14 @@ class GoldenSetTests(unittest.TestCase):
             (root / "labels.cache").write_bytes(b"generated cache")
             self.assertEqual(checksum_tree(root), before)
 
+    def test_eval_config_reports_unknown_keys_and_rejects_invalid_supported_values(self):
+        allowed, ignored = validate_eval_config({"imgsz": 640, "workers": 0, "foo": 1})
+        self.assertEqual(allowed, {"imgsz": 640, "workers": 0})
+        self.assertEqual(ignored, ["foo"])
+        with self.assertRaises(ToolError) as invalid:
+            validate_eval_config({"workers": "zero"})
+        self.assertEqual(invalid.exception.code, "EVAL_CONFIG_INVALID")
+
     def test_audit_auto_detects_configured_golden_leakage(self):
         try:
             from PIL import Image
@@ -240,6 +309,18 @@ class GoldenSetTests(unittest.TestCase):
 
 
 class TrainingLifecycleTests(unittest.TestCase):
+    def test_healing_policies_cover_runtime_and_cuda_compatibility_failures(self):
+        old = {"batch": 8, "workers": 2}
+        temp = propose_heal({"attempts": 0, "oldConfig": old, "errorCode": "TEMP_DIR_MISSING"})
+        self.assertTrue(temp["supported"])
+        self.assertEqual(temp["runtimeRecovery"], "WORKSPACE_RUNTIME_DIRS_RECREATED")
+        sandbox = propose_heal({"attempts": 0, "oldConfig": old, "errorCode": "SANDBOX_DATASET_SCAN_FAILED"})
+        self.assertEqual(sandbox["newConfig"]["workers"], 0)
+        nms = propose_heal({"attempts": 0, "oldConfig": old, "errorCode": "NMS_CUDA_MISMATCH"})
+        self.assertFalse(nms["supported"])
+        self.assertEqual(nms["requiredAction"], "bootstrap_python_env")
+        self.assertEqual(nms["bootstrapProfile"], "gpu")
+
     def test_stop_is_noop_for_completed_training_record(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

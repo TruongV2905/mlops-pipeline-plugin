@@ -240,26 +240,45 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   },
   {
     name: "drive_download",
-    description: "Download a Drive file into a guarded workspace path.",
+    description:
+      "Download one Drive file or a parallel batch into guarded workspace paths. For batch mode pass equally-sized fileIds and destinations arrays; default concurrency is 8 (maximum 16).",
     script: "tools/drive_manager.py",
     action: "download",
-    inputSchema: object({ fileId: string(), destination: string() }),
+    inputSchema: object(
+      {
+        fileId: string(),
+        destination: string(),
+        fileIds: stringArray,
+        destinations: stringArray,
+        concurrency: integer(1, 16),
+      },
+      [],
+    ),
     allowedAgents: ["data-agent"],
     approvalPolicy: "never",
-    timeoutMs: 180_000,
-    pathFields: ["destination"],
+    timeoutMs: 900_000,
+    pathFields: ["destination", "destinations"],
     mutation: true,
   },
   {
     name: "drive_upload",
-    description: "Upload a guarded local file to Drive.",
+    description:
+      "Upload one guarded local file or a parallel sources batch to a Drive folder; default concurrency is 8 (maximum 16).",
     script: "tools/drive_manager.py",
     action: "upload",
-    inputSchema: object({ source: string(), folderId: string() }),
+    inputSchema: object(
+      {
+        source: string(),
+        sources: stringArray,
+        folderId: string(),
+        concurrency: integer(1, 16),
+      },
+      ["folderId"],
+    ),
     allowedAgents: ["data-agent"],
     approvalPolicy: "never",
-    timeoutMs: 180_000,
-    pathFields: ["source"],
+    timeoutMs: 900_000,
+    pathFields: ["source", "sources"],
   },
   {
     name: "process_images",
@@ -418,7 +437,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: "propose_heal_config",
     description:
-      "Propose a deterministic bounded retry config only for recognized failures.",
+      "Propose a bounded recovery for CUDA OOM, workspace temp, sandbox label-scan, or CUDA NMS compatibility failures; environment repair may require bootstrap_python_env before retry.",
     script: "tools/train_yolo.py",
     action: "propose_heal_config",
     inputSchema: object({
@@ -433,7 +452,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: "eval_golden_set",
     description:
-      "Evaluate one model against the fixed validated golden manifest.",
+      "Evaluate one model against the fixed validated golden manifest; reject invalid supported config values and report ignored unknown config keys.",
     script: "tools/evaluate_model.py",
     action: "evaluate",
     inputSchema: object({
@@ -451,7 +470,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: "compare_models",
     description:
-      "Compare candidate and baseline evaluated on the same golden set and apply workspace thresholds.",
+      "Compare the persisted candidate and baseline evaluations from this run on the same golden set and apply workspace thresholds; caller baseline/candidate payloads are replaced by stored evidence.",
     script: "tools/compare_models.py",
     action: "compare",
     inputSchema: object(
