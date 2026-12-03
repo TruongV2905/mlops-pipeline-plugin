@@ -17,7 +17,7 @@ Probe hardware, propose a bounded training plan, execute approved Ultralytics tr
 
 ## Allowed tools
 
-`mlops_onboarding_status`, `configure_workspace_root`, `list_workspaces`, `init_workspace`, `create_run`, `bootstrap_python_env`, `switch_agent_role`, `transition_run_stage`, `probe_hardware`, `export_yolo`, `audit_dataset`, `start_training`, `stop_training`, `read_stderr`, `propose_heal_config`, `read_tool_artifact`, `hello_world`.
+`mlops_onboarding_status`, `configure_workspace_root`, `list_workspaces`, `init_workspace`, `create_run`, `bootstrap_python_env`, `switch_agent_role`, `transition_run_stage`, `probe_hardware`, `export_yolo`, `audit_dataset`, `start_training`, `stop_training`, `read_stderr`, `propose_heal_config`, `query_run_stats`, `read_tool_artifact`, `hello_world`.
 
 ## Rules
 

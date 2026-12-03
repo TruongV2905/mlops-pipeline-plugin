@@ -373,4 +373,93 @@ test('catalog removes verify_batch/generate_version/drive_upload, exposes latest
   assert.equal(evalTool.inputSchema.required?.includes('goldenChecksum'), false)
   assert.ok(evalTool.pathFields?.includes('baselineModelPath'))
   assert.ok(evalTool.pathFields?.includes('candidateModelPath'))
+
+  const statsTool = TOOL_DEFINITIONS.find((item) => item.name === 'query_run_stats')
+  assert.ok(statsTool)
+  assert.deepEqual(statsTool.allowedAgents, ['data-agent', 'trainer-agent', 'evaluator-agent'])
+})
+
+test('query_run_stats is callable from data-agent and returns tokenUsage, budget, and optimization stats', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'mlops-stats-token-'))
+  const { initWorkspace } = await import('../../src/workspace.js')
+  await initWorkspace(root, { workspaceId: 'ganoderma-v1', domain: 'ganoderma', classes: ['primordium', 'harvest_ready'] })
+  const tools = new Map<string, {
+    execute: (args: Record<string, unknown>, exec: { signal?: AbortSignal }) => Promise<unknown>
+    render: (args: unknown, value: unknown) => Array<{ type: 'text'; text: string }>
+  }>()
+  let disposer: (() => void) | undefined
+  const ctx = {
+    tools: {
+      register(def: {
+        name: string
+        execute: (args: Record<string, unknown>, exec: { signal?: AbortSignal }) => Promise<unknown>
+        output: { render: (args: unknown, value: unknown) => Array<{ type: 'text'; text: string }> }
+      }) {
+        tools.set(def.name, { execute: def.execute, render: def.output.render })
+        return () => { tools.delete(def.name) }
+      },
+    },
+    effect(factory: () => void | (() => void)) { disposer = factory() || undefined },
+  } as unknown as DshContext
+
+  const core = await mountDshTools(ctx, {
+    workspaceRoot: root,
+    statePath: ':memory:',
+    pluginRoot: process.cwd(),
+    pythonExecutable: process.execPath,
+    runtimeAgentRole: 'data-agent',
+  })
+  try {
+    core.orchestrator.createRun('ganoderma-v1', { runId: 'r_stats', traceId: 't_stats' })
+    core.tokenManagement.usage.record({
+      requestId: 'req_1',
+      attempt: 0,
+      workspaceId: 'ganoderma-v1',
+      runId: 'r_stats',
+      traceId: 't_stats',
+      agentRole: 'data-agent',
+      provider: 'gemini',
+      model: 'gemini-2.5-flash',
+      inputTokens: 1200,
+      outputTokens: 300,
+      cachedInputTokens: 400,
+      totalTokens: 1500,
+      usageSource: 'provider',
+      durationMs: 250,
+    })
+    core.events.emit('LLM_SKIPPED', { workspaceId: 'ganoderma-v1', runId: 'r_stats', traceId: 't_stats' }, {
+      tool: 'vision_triage',
+      reason: 'Exact version-aware vision cache hit',
+    })
+    core.events.emit('LLM_SKIPPED', { workspaceId: 'ganoderma-v1', runId: 'r_stats', traceId: 't_stats' }, {
+      tool: 'vision_triage',
+      reason: 'Resolved via local_rule without calling Gemini',
+    })
+
+    const statsTool = tools.get('query_run_stats')!
+    assert.ok(statsTool)
+    const raw = await statsTool.execute({ workspaceId: 'ganoderma-v1', runId: 'r_stats' }, {}) as {
+      tokenUsage: { actualTotalTokens: number; actualCachedInputTokens: number }
+      budget: { usedTokens: number; softLimit: number; hardLimit: number; status: string }
+      optimization: { llmSkippedCount: number; visionCacheHits: number; localGateSkips: number; llmAvoidanceRatePct: number }
+    }
+    assert.equal(raw.tokenUsage.actualTotalTokens, 1500)
+    assert.equal(raw.tokenUsage.actualCachedInputTokens, 400)
+    assert.equal(raw.budget.usedTokens, 1500)
+    assert.equal(raw.budget.status, 'OK')
+    assert.equal(raw.optimization.llmSkippedCount, 2)
+    assert.equal(raw.optimization.visionCacheHits, 1)
+    assert.equal(raw.optimization.localGateSkips, 1)
+    assert.equal(raw.optimization.llmAvoidanceRatePct, 66.67)
+
+    const rendered = JSON.parse(statsTool.render({ workspaceId: 'ganoderma-v1', runId: 'r_stats' }, raw)[0]!.text) as {
+      summary: { tokenUsage?: unknown; budget?: unknown; optimization?: unknown }
+    }
+    assert.ok(rendered.summary.tokenUsage)
+    assert.ok(rendered.summary.budget)
+    assert.ok(rendered.summary.optimization)
+  } finally {
+    disposer?.()
+    core.close()
+  }
 })

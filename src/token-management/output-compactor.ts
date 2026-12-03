@@ -143,7 +143,11 @@ export function compactToolOutput(
     const runs = asArray(safe.runs)
     const events = asArray(safe.events)
     summary.runCount = runs.length
+    if (safe.scope !== undefined) summary.scope = safe.scope
     if (safe.events !== undefined) summary.eventCount = events.length
+    if (safe.tokenUsage !== undefined) summary.tokenUsage = safe.tokenUsage
+    if (safe.budget !== undefined) summary.budget = safe.budget
+    if (safe.optimization !== undefined) summary.optimization = safe.optimization
     truncated = runs.length > MAX_SAMPLE_ITEMS || events.length > MAX_SAMPLE_ITEMS
     summary.runs = runs.slice(0, MAX_SAMPLE_ITEMS).map((item) => {
       if (!isObject(item)) return item

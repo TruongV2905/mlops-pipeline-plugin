@@ -465,11 +465,18 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: "query_run_stats",
     description:
-      "Read bounded run history and events; arbitrary SQL is not accepted.",
+      "Read bounded run history, events, token usage, budget utilization, and LLM optimization savings; arbitrary SQL is not accepted.",
     script: "@core",
     action: "query_run_stats",
-    inputSchema: object({ limit: integer(1, 500), includeEvents: boolean }, []),
-    allowedAgents: ["evaluator-agent"],
+    inputSchema: object(
+      {
+        limit: integer(1, 500),
+        includeEvents: boolean,
+        scope: { type: "string", enum: ["run", "workspace"] },
+      },
+      [],
+    ),
+    allowedAgents: ["data-agent", "trainer-agent", "evaluator-agent"],
     approvalPolicy: "never",
     timeoutMs: 10_000,
   },

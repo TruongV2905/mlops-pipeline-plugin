@@ -16,6 +16,7 @@ from evaluate_model import checksum_tree, validate_eval_config  # noqa: E402
 from drive_manager import download_batch, upload_batch  # noqa: E402
 from generate_report import generate  # noqa: E402
 from process_images import process as process_image  # noqa: E402
+from probe_hardware import discover_local_model_path  # noqa: E402
 from roboflow_manager import export_yolo, normalize_data_yaml, normalize_version_id, resolve_latest_version_id, upload as roboflow_upload  # noqa: E402
 from train_yolo import propose_heal, stop  # noqa: E402
 from vision_triage import triage  # noqa: E402
@@ -246,13 +247,71 @@ class ClassComparisonTests(unittest.TestCase):
         findings = compare_classes(["fruiting", "maturing"], self.expected)
         self.assertEqual(findings[0]["code"], "CLASS_SUBSET")
 
-    def test_reordered_subset_is_error(self):
-        findings = compare_classes(["maturing", "fruiting"], self.expected)
-        self.assertEqual(findings[0]["code"], "CLASS_ORDER_MISMATCH")
-        self.assertEqual(findings[0]["severity"], "error")
+    def test_reordered_subset_is_warning(self):
+        findings = compare_classes(["harvest_ready", "maturing"], self.expected)
+        codes = [item["code"] for item in findings]
+        self.assertEqual(codes, ["CLASS_ORDER_MISMATCH", "CLASS_SUBSET"])
+        self.assertTrue(all(item["severity"] == "warning" for item in findings))
+
+    def test_reordered_full_set_is_warning_only(self):
+        findings = compare_classes(["harvest_ready", "maturing", "fruiting", "primordium"], self.expected)
+        self.assertEqual([item["code"] for item in findings], ["CLASS_ORDER_MISMATCH"])
+        self.assertEqual(findings[0]["severity"], "warning")
+
+    def test_audit_passes_with_roboflow_az_subset_and_fails_with_unknown_class(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        with tempfile.TemporaryDirectory() as temp:
+            ws = Path(temp)
+            for split in ("train", "val"):
+                (ws / "datasets" / "v1" / split / "images").mkdir(parents=True)
+                (ws / "datasets" / "v1" / split / "labels").mkdir(parents=True)
+                img = ws / "datasets" / "v1" / split / "images" / f"{split}_0.jpg"
+                Image.new("RGB", (64, 64), "green" if split == "train" else "blue").save(img)
+                (ws / "datasets" / "v1" / split / "labels" / f"{split}_0.txt").write_text("0 0.5 0.5 0.3 0.3\n", encoding="utf-8")
+            yaml_path = ws / "datasets" / "v1" / "data.yaml"
+            yaml_path.write_text("train: train/images\nval: val/images\nnc: 2\nnames: [harvest_ready, maturing]\n", encoding="utf-8")
+            ws_cfg = {"classes": self.expected, "minSamplesPerClass": 10, "paths": {"goldenTestSet": "golden_test_set"}}
+
+            passed_res = audit({}, {"workspaceRoot": str(ws), "datasetPath": "datasets/v1", "workspaceConfig": ws_cfg})
+            self.assertTrue(passed_res["passed"])
+            warning_codes = {item["code"] for item in passed_res["warnings"]}
+            self.assertIn("CLASS_ORDER_MISMATCH", warning_codes)
+            self.assertIn("CLASS_SUBSET", warning_codes)
+            self.assertIn("CLASS_UNDERREPRESENTED", warning_codes)
+
+            yaml_path.write_text("train: train/images\nval: val/images\nnc: 2\nnames: [harvest_ready, alien_class]\n", encoding="utf-8")
+            failed_res = audit({}, {"workspaceRoot": str(ws), "datasetPath": "datasets/v1", "workspaceConfig": ws_cfg})
+            self.assertFalse(failed_res["passed"])
+            self.assertTrue(any(item["code"] == "CLASS_MAPPING_MISMATCH" and item["severity"] == "error" for item in failed_res["findings"]))
 
     def test_issue_defaults_to_error(self):
         self.assertEqual(issue("CODE", "message")["severity"], "error")
+
+
+class ProbeHardwareTests(unittest.TestCase):
+    def test_discover_local_model_path_priority(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ws = Path(temp)
+            cfg = {"paths": {"models": "models"}}
+            (ws / "models" / "uploaded").mkdir(parents=True)
+            (ws / "models" / "production").mkdir(parents=True)
+            (ws / "models" / "pretrained").mkdir(parents=True)
+            self.assertIsNone(discover_local_model_path(str(ws), cfg))
+
+            (ws / "models" / "uploaded" / "u.pt").write_bytes(b"weights")
+            self.assertEqual(discover_local_model_path(str(ws), cfg), "models/uploaded/u.pt")
+
+            (ws / "models" / "production" / "best.pt").write_bytes(b"weights")
+            self.assertEqual(discover_local_model_path(str(ws), cfg), "models/production/best.pt")
+
+            (ws / "models" / "pretrained" / "base.pt").write_bytes(b"weights")
+            self.assertEqual(discover_local_model_path(str(ws), cfg), "models/pretrained/base.pt")
+
+            (ws / "models" / "yolo11n.pt").write_bytes(b"weights")
+            self.assertEqual(discover_local_model_path(str(ws), cfg), "models/yolo11n.pt")
 
 
 class ExportTests(unittest.TestCase):

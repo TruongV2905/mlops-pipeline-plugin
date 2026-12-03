@@ -69,7 +69,7 @@ export class ToolRegistry {
       }
       hooks.onAuthorized?.()
 
-      if (definition.script === '@core') return this.executeCore(definition, invocation, identity)
+      if (definition.script === '@core') return this.executeCore(definition, invocation, identity, workspace)
       const envPath = await this.workspaces.guard(invocation.workspaceId, '.env', 'read')
       const workspaceEnv = resolveEnvPaths(filterNonEmptyEnv(await loadEnvFile(envPath.absolutePath)), workspace.root)
       const runtimeEnvironment = await preparePythonRuntimeEnvironment(workspace.root, workspaceEnv)
@@ -453,16 +453,92 @@ export class ToolRegistry {
     definition: ToolDefinition,
     invocation: ToolInvocation,
     identity: { workspaceId: string; runId: string; traceId: string },
+    workspace: Awaited<ReturnType<WorkspaceRegistry['resolve']>>,
   ): ToolExecutionResult {
     const started = Date.now()
     if (definition.action === 'query_run_stats') {
       const limit = typeof invocation.input.limit === 'number' ? invocation.input.limit : 100
       const includeEvents = invocation.input.includeEvents === true
+      const scope = invocation.input.scope === 'workspace' ? 'workspace' : 'run'
+      const runEvents = this.store.listEvents(invocation.workspaceId, invocation.runId)
+      const tmConfig = resolveTokenManagementConfig(workspace.config)
+      const usage = this.tokenManagement
+        ? this.tokenManagement.usage.summarize(invocation.workspaceId, scope === 'run' ? invocation.runId : undefined)
+        : {
+            workspaceId: invocation.workspaceId,
+            ...(scope === 'run' ? { runId: invocation.runId } : {}),
+            totalRequests: 0,
+            actualRequests: 0,
+            estimatedRequests: 0,
+            unknownRequests: 0,
+            coveragePct: 100,
+            actualInputTokens: 0,
+            actualOutputTokens: 0,
+            actualCachedInputTokens: 0,
+            actualReasoningTokens: 0,
+            actualTotalTokens: 0,
+            estimatedTotalTokens: 0,
+            byAgent: {},
+            byProvider: {},
+            byModel: {},
+          }
+      const extraBudgetGrants = this.store.sumBudgetGrants(invocation.workspaceId, invocation.runId)
+      const activeReservations = this.store.sumActiveBudgetReservations(invocation.workspaceId, invocation.runId)
+      const effectiveHardLimit = tmConfig.run.hardLimit + extraBudgetGrants
+      const usedTokens = usage.actualTotalTokens + usage.estimatedTotalTokens
+      const remainingTokens = Math.max(0, effectiveHardLimit - usedTokens)
+      const utilizationPct = effectiveHardLimit > 0
+        ? Math.min(100, Math.round((usedTokens / effectiveHardLimit) * 10000) / 100)
+        : 0
+      const budgetStatus = usedTokens >= effectiveHardLimit
+        ? 'EXCEEDED'
+        : usedTokens >= tmConfig.run.softLimit
+          ? 'WARNING'
+          : 'OK'
+      const skippedEvents = runEvents.filter((event) => event.type === 'LLM_SKIPPED')
+      let visionCacheHits = 0
+      let localGateSkips = 0
+      for (const event of skippedEvents) {
+        const reason = typeof event.data.reason === 'string' ? event.data.reason : ''
+        if (event.data.tool === 'vision_triage' && /cache/i.test(reason)) {
+          visionCacheHits += 1
+        } else if (event.data.tool === 'vision_triage' && /(local_rule|manual)/i.test(reason)) {
+          localGateSkips += 1
+        }
+      }
+      const deterministicSkips = Math.max(0, skippedEvents.length - visionCacheHits - localGateSkips)
+      const totalDecisionUnits = skippedEvents.length + usage.totalRequests
+      const llmAvoidanceRatePct = totalDecisionUnits > 0
+        ? Math.round((skippedEvents.length / totalDecisionUnits) * 10000) / 100
+        : 0
+
       const data: JsonObject = {
         tool: definition.name,
         source: 'sqlite-readonly',
+        scope,
         runs: this.store.listRuns(invocation.workspaceId, limit) as unknown as JsonObject['runs'],
-        ...(includeEvents ? { events: this.store.listEvents(invocation.workspaceId, invocation.runId) as unknown as JsonObject['events'] } : {}),
+        tokenUsage: usage as unknown as JsonObject,
+        budget: {
+          mode: tmConfig.mode,
+          softLimit: tmConfig.run.softLimit,
+          hardLimit: tmConfig.run.hardLimit,
+          extraBudgetGrants,
+          effectiveHardLimit,
+          activeReservations,
+          usedTokens,
+          remainingTokens,
+          utilizationPct,
+          status: budgetStatus,
+        },
+        optimization: {
+          llmSkippedCount: skippedEvents.length,
+          visionCacheHits,
+          localGateSkips,
+          deterministicSkips,
+          cachedInputTokens: usage.actualCachedInputTokens,
+          llmAvoidanceRatePct,
+        },
+        ...(includeEvents ? { events: runEvents as unknown as JsonObject['events'] } : {}),
       }
       const artifactRef = `art_${randomUUID()}`
       this.store.saveToolArtifact(artifactRef, invocation.workspaceId, invocation.runId, definition.name, redact(data) as JsonObject)

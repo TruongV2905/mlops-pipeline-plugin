@@ -163,15 +163,22 @@ def compare_classes(dataset_classes, expected):
     unknown = [name for name in dataset_classes if name not in expected]
     if unknown:
         return [issue("CLASS_MAPPING_MISMATCH", f"dataset has classes not present in workspace: {unknown}")]
+    findings = []
     positions = [expected.index(name) for name in dataset_classes]
     if positions != sorted(positions):
-        return [issue("CLASS_ORDER_MISMATCH", f"class order {dataset_classes} conflicts with workspace {expected}")]
+        findings.append(issue(
+            "CLASS_ORDER_MISMATCH",
+            f"class order {dataset_classes} differs from workspace {expected} (common with Roboflow A-Z export)",
+            severity="warning",
+        ))
     missing = [name for name in expected if name not in dataset_classes]
-    return [issue(
-        "CLASS_SUBSET",
-        f"version covers {len(dataset_classes)}/{len(expected)} workspace classes; missing={missing}",
-        severity="warning",
-    )]
+    if missing:
+        findings.append(issue(
+            "CLASS_SUBSET",
+            f"version covers {len(dataset_classes)}/{len(expected)} workspace classes; missing={missing}",
+            severity="warning",
+        ))
+    return findings
 
 
 def issue(code, message, severity="error", **extra):
