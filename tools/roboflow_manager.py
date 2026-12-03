@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import shutil
+import sys
 import threading
 import time
 import uuid
@@ -20,13 +22,14 @@ def dispatch(_request, data):
     action = data["action"]
     if action == "verify_batch":
         return verify_batch(data)
-    if action == "upload":
-        return upload(None, data)
-    project = get_project(data)
-    if action == "generate_version":
-        return generate_version(project, data)
-    if action == "export_yolo":
-        return export_yolo(project, data)
+    with contextlib.redirect_stdout(sys.stderr):
+        if action == "upload":
+            return upload(None, data)
+        project = get_project(data)
+        if action == "generate_version":
+            return generate_version(project, data)
+        if action == "export_yolo":
+            return export_yolo(project, data)
     raise ToolError("UNKNOWN_ACTION", f"Unsupported Roboflow action {action}")
 
 
@@ -197,11 +200,13 @@ def generate_version(project, data):
         version = project.generate_version(settings)
     except Exception as exc:
         raise ToolError("ROBOFLOW_VERSION_FAILED", "Roboflow dataset version generation failed", {"error": str(exc)}) from exc
-    if isinstance(version, dict):
+    if isinstance(version, (int, str)) and not isinstance(version, bool):
+        version_id = str(version).strip()
+    elif isinstance(version, dict):
         version_id = version.get("version") or version.get("id") or _remote_id(version)
     else:
         version_id = getattr(version, "version", None) or getattr(version, "id", None) or _remote_id(version)
-    if version_id is None or str(version_id).casefold() == "none":
+    if not version_id or str(version_id).casefold() == "none":
         raise ToolError("ROBOFLOW_VERSION_ID_MISSING", "Roboflow created a version but did not return a usable version ID")
     return {
         "source": "roboflow-python-sdk", "versionId": str(version_id), "batchId": data["batchId"],
