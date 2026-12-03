@@ -16,7 +16,7 @@ from evaluate_model import checksum_tree, validate_eval_config  # noqa: E402
 from drive_manager import download_batch, upload_batch  # noqa: E402
 from generate_report import generate  # noqa: E402
 from process_images import process as process_image  # noqa: E402
-from roboflow_manager import export_yolo, generate_version, normalize_data_yaml, normalize_version_id  # noqa: E402
+from roboflow_manager import export_yolo, generate_version, normalize_data_yaml, normalize_version_id, upload as roboflow_upload  # noqa: E402
 from train_yolo import propose_heal, stop  # noqa: E402
 from vision_triage import triage  # noqa: E402
 
@@ -102,6 +102,82 @@ class DatasetPathTests(unittest.TestCase):
             self.assertEqual(inc_res["routedAction"], "copied")
             self.assertTrue(tiny_incoming.is_file())
             self.assertTrue((rejected / "tiny_orig.jpg").is_file())
+
+    def test_process_images_and_vision_triage_batch_from_source_dir(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            incoming = root / "images" / "incoming"
+            processed = root / "images" / "processed"
+            rejected = root / "images" / "rejected"
+            incoming.mkdir(parents=True)
+            img1 = incoming / "a.png"
+            Image.new("RGB", (256, 256), "gray").save(img1)
+            (incoming / "a_dup.png").write_bytes(img1.read_bytes())
+            Image.new("RGB", (32, 32), "white").save(incoming / "tiny.png")
+
+            proc_res = process_image({}, {
+                "workspaceRoot": str(root),
+                "sourceDir": "images/incoming",
+                "destinationDir": "images/processed",
+                "concurrency": 2,
+            })
+            self.assertEqual(proc_res["mode"], "batch")
+            self.assertEqual(proc_res["totalCount"], 3)
+            self.assertEqual(proc_res["deduplicatedCount"], 1)
+            self.assertEqual(len(list(processed.glob("*.jpg"))), 2)
+
+            triage_res = triage({}, {
+                "workspaceRoot": str(root),
+                "workspaceConfig": {"paths": {"images": "images"}},
+                "sourceDir": "images/processed",
+                "provider": "local_rule",
+                "context": {},
+                "concurrency": 2,
+            })
+            self.assertEqual(triage_res["mode"], "batch")
+            self.assertEqual(triage_res["totalCount"], 2)
+            self.assertEqual(triage_res["rejectedCount"], 1)
+            self.assertEqual(len(list(rejected.glob("*.jpg"))), 1)
+            self.assertEqual(len(list(processed.glob("*.jpg"))), 1)
+
+    def test_roboflow_upload_batch_runs_concurrently_and_deduplicates_source_dir(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            processed = root / "images" / "processed"
+            processed.mkdir(parents=True)
+            (processed / "one.jpg").write_bytes(b"img-one")
+            (processed / "two.jpg").write_bytes(b"img-two")
+            (processed / "dup.jpg").write_bytes(b"img-one")
+
+            active = 0
+            max_active = 0
+            lock = threading.Lock()
+
+            def fake_worker(_project, image: Path, checksum: str):
+                nonlocal active, max_active
+                with lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                time.sleep(0.03)
+                with lock:
+                    active -= 1
+                return {"sha256": checksum, "remoteImageId": f"rf_{image.stem}", "path": str(image)}
+
+            res = roboflow_upload(
+                None,
+                {"workspaceRoot": str(root), "sourceDir": "images/processed", "batchId": "b1", "concurrency": 2},
+                project_factory=lambda: object(),
+                worker=fake_worker,
+            )
+            self.assertTrue(res["complete"])
+            self.assertEqual(res["uploadedCount"], 2)
+            self.assertEqual(res["skippedDuplicateCount"], 1)
+            self.assertEqual(len(res["remoteIds"]), 2)
+            self.assertGreater(max_active, 1)
 
 
 class DriveBatchTests(unittest.TestCase):
@@ -255,6 +331,54 @@ class ExportTests(unittest.TestCase):
                 "batchId": "b1", "settings": {"augmentation": {}, "preprocessing": {}},
             })
             self.assertEqual(result["versionId"], "7")
+
+    def test_generate_version_populates_default_settings_and_export_auto_splits_missing_val(self):
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = Path(temp)
+            evidence = workspace / "evidence.json"
+            evidence.write_text('{"batchId":"b1","expectedRemoteIds":["img1"],"images":[{"remoteImageId":"img1","annotated":true}]}', encoding="utf-8")
+            captured = {}
+
+            class Version:
+                def download(self, _fmt, location, overwrite=False):
+                    loc = Path(location)
+                    (loc / "train" / "images").mkdir(parents=True)
+                    (loc / "train" / "labels").mkdir(parents=True)
+                    for idx in range(5):
+                        (loc / "train" / "images" / f"img_{idx}.jpg").write_bytes(f"img-{idx}".encode("ascii"))
+                        (loc / "train" / "labels" / f"img_{idx}.txt").write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+                    (loc / "data.yaml").write_text("train: ../train/images\nval: ../valid/images\nnc: 1\nnames: [maturing]\n", encoding="utf-8")
+                    return type("Dataset", (), {"location": str(loc)})()
+
+            class Project:
+                def generate_version(self, settings):
+                    captured["settings"] = settings
+                    return {"version": 9}
+
+                def version(self, _value):
+                    return Version()
+
+            ver_res = generate_version(Project(), {
+                "workspaceRoot": str(workspace), "evidencePath": "evidence.json",
+                "batchId": "b1", "settings": {},
+            })
+            self.assertEqual(ver_res["versionId"], "9")
+            self.assertEqual(captured["settings"]["preprocessing"]["auto-orient"], True)
+            self.assertEqual(captured["settings"]["preprocessing"]["resize"]["width"], 640)
+            self.assertEqual(captured["settings"]["augmentation"], {})
+
+            exp_res = export_yolo(Project(), {
+                "workspaceRoot": str(workspace),
+                "destination": "datasets/v9",
+                "versionId": "9",
+            })
+            self.assertTrue(exp_res["autoSplitValFromTrain"])
+            self.assertEqual(exp_res["splitCounts"], {"train": 4, "val": 1})
+            dest = workspace / "datasets" / "v9"
+            self.assertEqual(len(list((dest / "train" / "images").glob("*.jpg"))), 4)
+            self.assertEqual(len(list((dest / "val" / "images").glob("*.jpg"))), 1)
+            self.assertEqual(len(list((dest / "val" / "labels").glob("*.txt"))), 1)
+            self.assertIn("val: val/images", (dest / "data.yaml").read_text(encoding="utf-8"))
 
 
 class GoldenSetTests(unittest.TestCase):

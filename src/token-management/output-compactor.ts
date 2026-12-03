@@ -82,6 +82,10 @@ export function compactToolOutput(
       truncated = true
     }
     if (findings.length > 0) summary.sampleFindings = findings.slice(0, MAX_SAMPLE_ITEMS)
+    const rawWarnings = asArray(safe.warnings)
+    if (rawWarnings.length > 0) {
+      summary.warnings = rawWarnings.slice(0, MAX_SAMPLE_ITEMS).map(formatAuditWarning)
+    }
   } else if (tool === 'read_stderr') {
     const lines = asArray(safe.lines).map((item) => clipString(String(item), MAX_STRING_CHARS))
     summary.totalLines = lines.length
@@ -90,9 +94,44 @@ export function compactToolOutput(
   } else if (tool === 'roboflow_upload') {
     const mapping = asArray(safe.mapping)
     const failures = asArray(safe.failures)
-    summary.uploadedCount = mapping.length
+    const remoteIds = asArray(safe.remoteIds)
+    summary.uploadedCount = typeof safe.uploadedCount === 'number' ? safe.uploadedCount : mapping.length
+    if (safe.skippedDuplicateCount !== undefined) summary.skippedDuplicateCount = safe.skippedDuplicateCount
     summary.failureCount = failures.length
-    truncated = mapping.length > MAX_SAMPLE_ITEMS || failures.length > MAX_SAMPLE_ITEMS
+    if (remoteIds.length > 0) summary.sampleRemoteIds = remoteIds.slice(0, MAX_SAMPLE_ITEMS)
+    truncated = mapping.length > MAX_SAMPLE_ITEMS || failures.length > MAX_SAMPLE_ITEMS || remoteIds.length > MAX_SAMPLE_ITEMS
+    if (failures.length > 0) summary.sampleFailures = failures.slice(0, MAX_SAMPLE_ITEMS)
+  } else if (tool === 'process_images' && safe.mode === 'batch') {
+    for (const key of ['mode', 'totalCount', 'uniqueCount', 'succeededCount', 'reusedCount', 'deduplicatedCount', 'failureCount', 'concurrency', 'durationMs'] as const) {
+      if (safe[key] !== undefined) summary[key] = safe[key]!
+    }
+    const processedPaths = asArray(safe.processedPaths)
+    const failures = asArray(safe.failures)
+    if (processedPaths.length > MAX_SAMPLE_ITEMS || failures.length > MAX_SAMPLE_ITEMS || asArray(safe.results).length > MAX_SAMPLE_ITEMS) {
+      truncated = true
+    }
+    if (processedPaths.length > 0) summary.sampleProcessedPaths = processedPaths.slice(0, MAX_SAMPLE_ITEMS)
+    if (failures.length > 0) summary.sampleFailures = failures.slice(0, MAX_SAMPLE_ITEMS)
+  } else if (tool === 'vision_triage' && safe.mode === 'batch') {
+    for (const key of ['mode', 'totalCount', 'keptCount', 'rejectedCount', 'borderlineCount', 'errorCount', 'cacheHitCount', 'llmSkippedCount', 'concurrency', 'durationMs'] as const) {
+      if (safe[key] !== undefined) summary[key] = safe[key]!
+    }
+    const keptPaths = asArray(safe.keptPaths)
+    const rejectedPaths = asArray(safe.rejectedPaths)
+    const borderlinePaths = asArray(safe.borderlinePaths)
+    const failures = asArray(safe.failures)
+    if (
+      keptPaths.length > MAX_SAMPLE_ITEMS
+      || rejectedPaths.length > MAX_SAMPLE_ITEMS
+      || borderlinePaths.length > MAX_SAMPLE_ITEMS
+      || failures.length > MAX_SAMPLE_ITEMS
+      || asArray(safe.results).length > MAX_SAMPLE_ITEMS
+    ) {
+      truncated = true
+    }
+    if (keptPaths.length > 0) summary.sampleKeptPaths = keptPaths.slice(0, MAX_SAMPLE_ITEMS)
+    if (rejectedPaths.length > 0) summary.sampleRejectedPaths = rejectedPaths.slice(0, MAX_SAMPLE_ITEMS)
+    if (borderlinePaths.length > 0) summary.sampleBorderlinePaths = borderlinePaths.slice(0, MAX_SAMPLE_ITEMS)
     if (failures.length > 0) summary.sampleFailures = failures.slice(0, MAX_SAMPLE_ITEMS)
   } else if (tool === 'verify_batch') {
     for (const key of ['batchId', 'annotated', 'unannotated', 'evidenceSha256'] as const) {
@@ -152,7 +191,7 @@ export function paginateArtifactPayload(
 ): { offset: number; limit: number; totalItems: number | null; page: JsonValue; hasMore: boolean } {
   const safeOffset = Math.max(0, offset)
   const safeLimit = Math.min(50, Math.max(1, limit))
-  const listKey = ['images', 'newImages', 'files', 'lines', 'findings', 'missingLabels', 'invalidLabels', 'mapping', 'runs', 'events']
+  const listKey = ['images', 'newImages', 'files', 'lines', 'findings', 'missingLabels', 'invalidLabels', 'mapping', 'results', 'processedPaths', 'keptPaths', 'rejectedPaths', 'borderlinePaths', 'remoteIds', 'runs', 'events']
     .find((key) => Array.isArray(payload[key]))
   if (listKey) {
     const items = payload[listKey] as JsonValue[]
@@ -203,6 +242,16 @@ function isObject(value: unknown): value is JsonObject {
 
 function clipString(value: string, maxChars: number): string {
   return value.length > maxChars ? `${value.slice(0, maxChars)}...` : value
+}
+
+function formatAuditWarning(item: JsonValue): string {
+  if (typeof item === 'string') return clipString(item, MAX_STRING_CHARS)
+  if (isObject(item)) {
+    const code = typeof item.code === 'string' ? item.code : 'WARNING'
+    const message = typeof item.message === 'string' ? item.message : JSON.stringify(item)
+    return clipString(`[${code}] ${message}`, MAX_STRING_CHARS)
+  }
+  return clipString(String(item), MAX_STRING_CHARS)
 }
 
 function compactValue(value: JsonValue, depth = 0): { value: JsonValue; truncated: boolean } {

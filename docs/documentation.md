@@ -302,10 +302,10 @@ Host phải giữ `agent` là identity đáng tin cậy. Không copy giá trị 
 1. Tạo run ở `DISCOVERED`.
 2. Chuyển sang `PREPROCESSING`.
 3. Gọi `scan_images` cho `images/incoming`.
-4. Gọi `process_images` để tạo JPG hợp lệ trong `images/processed`.
+4. Gọi `process_images` (dùng `imagePaths[]` hoặc `sourceDir` nếu nhiều ảnh) để tạo JPG hợp lệ trong `images/processed` (tự bỏ qua/tái sử dụng bản trùng SHA-256).
 5. Chuyển sang `TRIAGING`.
-6. Gọi `vision_triage` với provider `local_rule`, `manual` hoặc `gemini`.
-7. Đưa ảnh không chắc chắn vào review/borderline theo kết quả.
+6. Gọi `vision_triage` (`imagePath` hoặc batch `sourceDir`/`imagePaths[]`) với provider `auto`, `local_rule`, `manual` hoặc `gemini`.
+7. Ảnh `REJECTED` từ `images/processed` tự động chuyển sang `images/rejected`, ảnh `BORDERLINE` tự chuyển sang `images/borderline`.
 8. Khi annotation đã có evidence, chuyển tới dataset approval/export/audit tương ứng.
 9. Gọi `audit_dataset`.
 10. Chỉ chuyển đến `WAITING_TRAIN_APPROVAL` khi audit pass đã được lưu.
@@ -337,8 +337,8 @@ Cloud mode bổ sung:
 
 1. `drive_list` hoặc `DriveWatcher` phát hiện file mới.
 2. `drive_download` tải vào path đã guard; dùng `fileIds[]` + `destinations[]` để tải song song thay vì gọi từng ảnh.
-3. `vision_triage` có thể dùng Gemini với JSON response được validate.
-4. `roboflow_upload` upload batch và lưu mapping SHA/remote ID.
+3. `vision_triage` hỗ trợ batch song song qua `sourceDir`/`imagePaths[]` (`auto` dùng `local_quality_gate` + Gemini + `vision_cache`).
+4. `roboflow_upload` hỗ trợ `sourceDir: "images/processed"` hoặc `imagePaths[]` upload song song (mặc định 8 luồng) và lưu mapping SHA/remote ID.
 5. `verify_batch` xác minh trạng thái annotation và evidence.
 6. Operator cấp approval `dataset-version`.
 7. `generate_version` tạo version bất biến.
@@ -365,9 +365,9 @@ User click hoặc thông báo ngoài hệ thống không thay thế evidence. N�
 | `drive_list` | `folderId`, `pageToken?` | Không | Có pagination |
 | `drive_download` | Một file: `fileId`, `destination`; batch: `fileIds[]`, `destinations[]`, `concurrency?` | Không | Mọi destination phải trong workspace; batch tối đa 256 file, concurrency mặc định 8, tối đa 16 |
 | `drive_upload` | Một file: `source`, `folderId`; batch: `sources[]`, `folderId`, `concurrency?` | Không | Mọi source phải trong workspace; batch tối đa 256 file, concurrency mặc định 8, tối đa 16 |
-| `process_images` | `imagePath`, `destinationDir`, `maxPixels?` | Không | Giữ original, tạo JPG |
-| `vision_triage` | `imagePath`, `provider`, `context` | Không | Provider: Gemini/local/manual |
-| `roboflow_upload` | `imagePaths`, `batchId` | Không | Dedup theo identity khi có thể |
+| `process_images` | Một ảnh: `imagePath`, `destinationDir`; batch: `imagePaths[]` hoặc `sourceDir`, `destinationDir`, `maxPixels?`, `concurrency?` | Không | Giữ original, tạo JPG; dedup SHA-256; batch tối đa 512 ảnh, concurrency mặc định 4 |
+| `vision_triage` | Một ảnh: `imagePath`; batch: `imagePaths[]` hoặc `sourceDir`, `provider`, `context`, `concurrency?` | Không | Provider `auto`/`gemini`/`local_rule`/`manual`; tự move `REJECTED`/`BORDERLINE` |
+| `roboflow_upload` | `batchId` + (`imagePaths[]` hoặc `sourceDir`), `concurrency?` | Không | Dedup SHA-256, upload song song mặc định 8 luồng (tối đa 16) |
 | `verify_batch` | `remoteIds`, `batchId`, `evidencePath?` | Không | Trả evidence annotation |
 | `generate_version` | `batchId`, `evidencePath`, `settings` | `dataset-version` | Version bất biến |
 | `export_yolo` | `versionId`, `destination` | Không | Validate `data.yaml`, không overwrite |

@@ -167,7 +167,8 @@ test('TO-04: 1000-image output is compacted, persisted, and retrievable with wor
 
   const failedAudit = compactToolOutput('audit_dataset', {
     passed: false,
-    findings: [{ code: 'MISSING_LABELS', message: '2 missing' }],
+    findings: [{ code: 'MISSING_LABELS', message: '2 missing' }, { code: 'CLASS_SUBSET', message: '1/4 classes', severity: 'warning' }],
+    warnings: [{ code: 'CLASS_SUBSET', message: '1/4 classes', severity: 'warning' }],
     missingLabels: ['a.txt', 'b.txt'],
     corruptImages: [],
     invalidLabels: [],
@@ -176,6 +177,7 @@ test('TO-04: 1000-image output is compacted, persisted, and retrievable with wor
   })
   assert.equal(failedAudit.status, 'FAILED')
   assert.equal(failedAudit.summary.passed, false)
+  assert.deepEqual(failedAudit.summary.warnings, ['[CLASS_SUBSET] 1/4 classes'])
 
   const evalChecksumError = compactToolOutput('eval_golden_set', {
     code: 'INVALID_GOLDEN_SET',
@@ -527,6 +529,90 @@ test('TO-07/TO-08/TO-09/TO-10: usage tracking, atomic budget pause/resume, compa
   // Ensure tool turn at boundary didn't become orphaned without its assistant call
   const firstNonSystem = compacted.messages.filter((m) => m.role !== 'system')[0]
   assert.notEqual(firstNonSystem?.role, 'tool')
+
+  // 8) Batch vision_triage supports sourceDir, mixes cache hits + uncached usage, and compacts outputs
+  const batchWsRoot = (await initWorkspace(root, { workspaceId: 'ws-batch' })).workspace.root
+  const batchProcDir = path.join(batchWsRoot, 'images', 'processed')
+  const cachedBadPath = path.join(batchProcDir, 'bad_cached.jpg')
+  const freshGoodPath = path.join(batchProcDir, 'good_fresh.jpg')
+  await writeFile(cachedBadPath, 'batch-bad-bytes', 'utf8')
+  await writeFile(freshGoodPath, 'batch-good-bytes', 'utf8')
+
+  const batchWs = await workspaces.resolve('ws-batch')
+  const batchPolicyHash = createHash('sha256').update(JSON.stringify({
+    domain: batchWs.config.domain,
+    classes: batchWs.config.classes,
+    vision: resolveTokenManagementConfig(batchWs.config).vision,
+  })).digest('hex')
+  const badSha = createHash('sha256').update('batch-bad-bytes').digest('hex')
+  reopenedTokenMgmt.cache.storeDecision({
+    workspaceId: 'ws-batch',
+    imageSha256: badSha,
+    model: 'gemini-2.5-flash',
+    promptVersion: 'vision-triage-v2',
+    policyHash: batchPolicyHash,
+    preprocessingVersion: 'dim=1024:q=85:gate=shadow',
+  }, {
+    decision: 'REJECTED',
+    reason: 'Cached blur reject',
+    confidence: 0.91,
+    source: 'gemini',
+  })
+
+  const batchRegistry = new ToolRegistry(
+    workspaces,
+    new PythonRunner({ executable: process.execPath, pluginRoot: process.cwd() }),
+    reopenedApprovals,
+    reopenedEvents,
+    reopenedStore,
+    [{ ...visionDef, inputSchema: { ...visionDef.inputSchema, properties: { ...visionDef.inputSchema.properties, imagePaths: { type: 'array' }, sourceDir: { type: 'string' }, concurrency: { type: 'integer' } }, required: ['provider', 'context'] }, pathFields: ['imagePath', 'imagePaths', 'sourceDir'] }],
+    reopenedTokenMgmt,
+  )
+
+  const prevModel = process.env.GEMINI_MODEL
+  process.env.GEMINI_MODEL = 'gemini-2.5-flash'
+  try {
+    const batchRes = await batchRegistry.execute({
+      tool: 'vision_triage',
+      agent: 'data-agent',
+      workspaceId: 'ws-batch',
+      runId: 'run-batch-1',
+      traceId: 'tr-batch-1',
+      input: { sourceDir: 'images/processed', provider: 'auto', context: {}, concurrency: 2 },
+    })
+    assert.equal(batchRes.terminal.data.mode, 'batch')
+    assert.equal(batchRes.terminal.data.totalCount, 2)
+    assert.equal(batchRes.terminal.data.cacheHitCount, 1)
+    assert.equal(batchRes.terminal.data.rejectedCount, 1)
+    assert.equal(batchRes.terminal.data.keptCount, 1)
+    assert.equal(reopenedTokenMgmt.usage.summarize('ws-batch', 'run-batch-1').actualTotalTokens, 540)
+
+    const { existsSync } = await import('node:fs')
+    assert.equal(existsSync(cachedBadPath), false)
+    assert.equal(existsSync(path.join(batchWsRoot, 'images', 'rejected', 'bad_cached.jpg')), true)
+
+    // Second batch run on images/processed now hits cache for freshGoodPath with 0 Gemini calls
+    const batchRes2 = await batchRegistry.execute({
+      tool: 'vision_triage',
+      agent: 'data-agent',
+      workspaceId: 'ws-batch',
+      runId: 'run-batch-1',
+      traceId: 'tr-batch-2',
+      input: { sourceDir: 'images/processed', provider: 'auto', context: {} },
+    })
+    assert.equal(batchRes2.terminal.data.totalCount, 1)
+    assert.equal(batchRes2.terminal.data.cacheHitCount, 1)
+    assert.equal(reopenedTokenMgmt.usage.summarize('ws-batch', 'run-batch-1').actualTotalTokens, 540)
+
+    const compactedBatch = compactToolOutput('vision_triage', batchRes.terminal.data)
+    assert.equal(compactedBatch.summary.mode, 'batch')
+    assert.equal(compactedBatch.summary.keptCount, 1)
+    assert.equal(compactedBatch.summary.rejectedCount, 1)
+    assert.equal((compactedBatch.summary as Record<string, unknown>).results, undefined)
+  } finally {
+    if (prevModel === undefined) delete process.env.GEMINI_MODEL
+    else process.env.GEMINI_MODEL = prevModel
+  }
   reopenedStore.close()
 })
 

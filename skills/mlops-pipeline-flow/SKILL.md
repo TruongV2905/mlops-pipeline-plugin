@@ -21,7 +21,8 @@ Follow this deterministic lifecycle when operating `mlops-pipeline-plugin`:
 
 ## 2. Pipeline Stages & Role Switching (No DSH Restart Needed)
 
-- **Data stage (`data-agent` or `all`):** `scan_images` -> `process_images` -> `vision_triage` -> (`drive_*`, `roboflow_upload`, `verify_batch`, `generate_version` [requires `dataset-version` approval], `export_yolo`) -> `audit_dataset`.
+- **Data stage (`data-agent` or `all`):** `scan_images` -> `process_images` (batch via `imagePaths[]` or `sourceDir`) -> `vision_triage` (batch via `imagePaths[]` or `sourceDir` with `provider: "auto"`; automatically moves `REJECTED` to `images/rejected` and `BORDERLINE` to `images/borderline`) -> (`drive_*` batch via `fileIds[]`+`destinations[]`/`sources[]`, `roboflow_upload` batch via `sourceDir: "images/processed"` or `imagePaths[]`, `verify_batch`, `generate_version` [requires `dataset-version` approval], `export_yolo`) -> `audit_dataset`.
+  - When handling multiple images, always call the batch/parallel parameters once instead of looping one image per LLM turn.
   - Required gate before training: `audit_dataset` must pass (`passed: true`).
 - **Training stage (`trainer-agent` or `all`):**
   - If mounted in single-role mode and `roleLocked` is false, switch live with `switch_agent_role({ role: "trainer-agent" })` (or ask the user to run `/mlops-role trainer-agent`) instead of restarting DSH.

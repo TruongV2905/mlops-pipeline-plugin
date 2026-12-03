@@ -39,8 +39,8 @@ flowchart LR
 5. `create_run({ workspaceId, runId? })` — khởi tạo run ở stage `DISCOVERED`.
 
 ### Bước 2 — Data (`data-agent`, hoặc `all`)
-- Local mode: `scan_images` → `process_images` → `vision_triage` (`provider: "auto" | "local_rule" | "manual" | "gemini"`) → chuẩn bị YOLO dataset → `audit_dataset`.
-- Cloud mode bổ sung: `drive_list` / `drive_download` → `roboflow_upload` → `verify_batch` → xin CLI `approve --action dataset-version` → `generate_version` → `export_yolo` → `audit_dataset`. Khi có nhiều ảnh, gọi một lần với `fileIds[]` + `destinations[]` (hoặc upload bằng `sources[]`) để chạy song song; không lặp một tool call cho từng ảnh.
+- Local mode: `scan_images` → `process_images` (dùng batch `imagePaths[]` hoặc `sourceDir` khi nhiều ảnh) → `vision_triage` (`provider: "auto" | "local_rule" | "manual" | "gemini"`, hỗ trợ batch `sourceDir: "images/processed"`/`imagePaths[]`; ảnh `REJECTED` tự chuyển sang `images/rejected/`, `BORDERLINE` sang `images/borderline/`) → chuẩn bị YOLO dataset → `audit_dataset`.
+- Cloud mode bổ sung: `drive_list` / `drive_download` (`fileIds[]` + `destinations[]` chạy song song) → `roboflow_upload` (`sourceDir: "images/processed"` hoặc `imagePaths[]`, chạy song song) → `verify_batch` → xin CLI `approve --action dataset-version` → `generate_version` → `export_yolo` → `audit_dataset`. Khi có nhiều ảnh, luôn gọi một lần dạng batch thay vì lặp từng ảnh mỗi lượt chat.
 - **Gate bắt buộc:** `audit_dataset` phải trả `passed: true` và được lưu vào SQLite trước khi chuyển sang `WAITING_TRAIN_APPROVAL` và trước khi `start_training` được phép chạy.
 
 ### Bước 3 — Training (`trainer-agent`, hoặc `all`)

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFile, mkdir, readFile, rename, stat, unlink } from 'node:fs/promises'
+import { copyFile, mkdir, readdir, readFile, rename, stat, unlink } from 'node:fs/promises'
 import path from 'node:path'
 import { SCHEMA_VERSION, type JsonObject, type ToolDefinition, type ToolExecutionResult, type ToolInvocation } from './contracts.js'
 import { ApprovalGate, hashApprovalConfig } from '../guardrails/approval_gate.js'
@@ -85,20 +85,31 @@ export class ToolRegistry {
         policyHash: string
         preprocessingVersion: string
       } | undefined
+      let visionBatchContext: {
+        orderedPaths: string[]
+        cachedByIndex: Map<number, JsonObject>
+        uncachedIndices: number[]
+        policyHash: string
+        preprocessingVersion: string
+      } | undefined
       let visionModel = workspaceEnv.GEMINI_MODEL || process.env.GEMINI_MODEL || tmConfig.routing.lightweightModel || tmConfig.routing.primaryModel || 'unconfigured'
 
-      if (definition.name === 'vision_triage' && this.tokenManagement) {
+      if (definition.name === 'vision_triage') {
+        const isSingleMode = typeof input.imagePath === 'string' && input.imagePath.length > 0
+        if (!isSingleMode && !Array.isArray(input.imagePaths) && typeof input.sourceDir !== 'string') {
+          throw new PluginError('INVALID_INPUT', 'vision_triage requires imagePath, imagePaths, or sourceDir')
+        }
         const provider = String(input.provider ?? 'manual')
-        if (provider === 'gemini' || provider === 'auto') {
+        const policyHash = createHash('sha256').update(JSON.stringify({
+          domain: workspace.config.domain,
+          classes: workspace.config.classes,
+          vision: tmConfig.vision,
+        })).digest('hex')
+        const preprocessingVersion = `dim=${tmConfig.vision.maxInferenceDim}:q=${tmConfig.vision.inferenceJpegQuality}:gate=${tmConfig.vision.localQualityGate}`
+
+        if (isSingleMode && this.tokenManagement && (provider === 'gemini' || provider === 'auto')) {
           const started = Date.now()
           const imageSha256 = await sha256FileIfPresent(String(input.imagePath))
-          const policyHash = createHash('sha256').update(JSON.stringify({
-            domain: workspace.config.domain,
-            classes: workspace.config.classes,
-            vision: tmConfig.vision,
-          })).digest('hex')
-          const preprocessingVersion = `dim=${tmConfig.vision.maxInferenceDim}:q=${tmConfig.vision.inferenceJpegQuality}:gate=${tmConfig.vision.localQualityGate}`
-
           if (imageSha256) {
             visionCacheKeyInput = {
               workspaceId: workspace.id,
@@ -147,18 +158,94 @@ export class ToolRegistry {
             throw new PluginError('TOKEN_BUDGET_PAUSED', budget.reason)
           }
           visionReservationId = budget.reservationId
-          input.visionPolicy = {
-            localQualityGate: tmConfig.vision.localQualityGate,
-            maxInferenceDim: tmConfig.vision.maxInferenceDim,
-            inferenceJpegQuality: tmConfig.vision.inferenceJpegQuality,
-            blurRejectThreshold: tmConfig.vision.blurRejectThreshold,
-            blurUncertainThreshold: tmConfig.vision.blurUncertainThreshold,
-            nearDuplicateHammingThreshold: tmConfig.vision.nearDuplicateHammingThreshold,
-            uncertainAction: tmConfig.vision.uncertainAction,
-            maxOutputTokens: tmConfig.execution.maxOutputTokensPerCall,
-            promptVersion: VISION_PROMPT_VERSION,
+          input.visionPolicy = buildVisionPolicyPayload(tmConfig, preprocessingVersion)
+        } else if (!isSingleMode && this.tokenManagement && (provider === 'gemini' || provider === 'auto')) {
+          const started = Date.now()
+          const orderedPaths = await resolveVisionBatchPaths(input)
+          const cachedByIndex = new Map<number, JsonObject>()
+          const uncachedIndices: number[] = []
+          const uncachedPaths: string[] = []
+
+          for (let index = 0; index < orderedPaths.length; index += 1) {
+            const filePath = orderedPaths[index]!
+            const imageSha256 = await sha256FileIfPresent(filePath)
+            if (imageSha256 && tmConfig.vision.cacheEnabled) {
+              const hit = this.tokenManagement.cache.lookup({
+                workspaceId: workspace.id,
+                imageSha256,
+                model: visionModel,
+                promptVersion: VISION_PROMPT_VERSION,
+                policyHash,
+                preprocessingVersion,
+              }, identity)
+              if (hit) {
+                this.events.emit('LLM_SKIPPED', identity, {
+                  tool: definition.name,
+                  reason: 'Exact version-aware vision cache hit',
+                  imageSha256,
+                })
+                const cachedRouting = await this.routeCachedVisionImage(workspace, filePath, hit.decision)
+                cachedByIndex.set(index, {
+                  decision: hit.decision,
+                  reason: hit.reason,
+                  confidence: hit.confidence,
+                  source: hit.source,
+                  ...(hit.model ? { model: hit.model } : {}),
+                  ...cachedRouting,
+                  cacheHit: true,
+                  imagePath: filePath,
+                  imageSha256,
+                })
+                continue
+              }
+            }
+            uncachedIndices.push(index)
+            uncachedPaths.push(filePath)
+          }
+
+          if (uncachedPaths.length === 0) {
+            const batchPayload = buildMergedVisionBatchPayload(orderedPaths, cachedByIndex, [], [], Date.now() - started, 0)
+            const syntheticResult: ToolExecutionResult = {
+              terminal: {
+                schemaVersion: SCHEMA_VERSION,
+                type: 'TOOL_RESULT',
+                ...identity,
+                timestamp: new Date().toISOString(),
+                data: batchPayload,
+              },
+              events: [],
+              stderr: '',
+              durationMs: Date.now() - started,
+              exitCode: 0,
+            }
+            this.persistToolOutcome(definition, invocation, syntheticResult)
+            const terminal = this.events.ingest(syntheticResult.terminal)
+            return { ...syntheticResult, events: [terminal], terminal }
+          }
+
+          const perImageInput = estimateJsonTokens(input.context) + estimateImageTokens(undefined, undefined, tmConfig.vision.maxInferenceDim) + 120
+          const budget = this.tokenManagement.budget.reserve({
+            workspaceId: workspace.id,
+            runId: invocation.runId,
+            traceId: invocation.traceId,
+            agentRole: invocation.agent,
+            estimatedInputTokens: perImageInput * uncachedPaths.length,
+            estimatedOutputTokens: tmConfig.execution.maxOutputTokensPerCall * uncachedPaths.length,
+          }, tmConfig)
+          if (budget.decision === 'PAUSE') {
+            throw new PluginError('TOKEN_BUDGET_PAUSED', budget.reason)
+          }
+          visionReservationId = budget.reservationId
+          visionBatchContext = {
+            orderedPaths,
+            cachedByIndex,
+            uncachedIndices,
+            policyHash,
             preprocessingVersion,
           }
+          input.imagePaths = uncachedPaths
+          delete input.sourceDir
+          input.visionPolicy = buildVisionPolicyPayload(tmConfig, preprocessingVersion)
         }
       }
 
@@ -197,7 +284,19 @@ export class ToolRegistry {
       }
 
       if (definition.name === 'vision_triage' && this.tokenManagement) {
-        this.reconcileVisionResult(invocation, result, visionReservationId, visionModel, visionCacheKeyInput, tmConfig.vision.cacheEnabled, tmConfig.vision.cacheTtlSeconds)
+        if (visionBatchContext) {
+          this.reconcileVisionBatchResult(
+            invocation,
+            result,
+            visionReservationId,
+            visionModel,
+            visionBatchContext,
+            tmConfig.vision.cacheEnabled,
+            tmConfig.vision.cacheTtlSeconds,
+          )
+        } else {
+          this.reconcileVisionResult(invocation, result, visionReservationId, visionModel, visionCacheKeyInput, tmConfig.vision.cacheEnabled, tmConfig.vision.cacheTtlSeconds)
+        }
       }
       this.persistToolOutcome(definition, invocation, result)
       const terminal = this.events.ingest(result.terminal)
@@ -328,7 +427,7 @@ export class ToolRegistry {
     for (const field of definition.pathFields ?? []) {
       const value = input[field]
       if (value === undefined) continue
-      const operation = definition.mutation && /destination|dir/i.test(field) ? 'write' : 'read'
+      const operation = definition.mutation && /destination/i.test(field) ? 'write' : 'read'
       if (typeof value === 'string') {
         input[field] = (await this.workspaces.guard(workspaceId, value, operation)).absolutePath
       } else if (Array.isArray(value) && value.every((item) => typeof item === 'string')) {
@@ -454,6 +553,124 @@ export class ToolRegistry {
       })
     }
   }
+
+  private reconcileVisionBatchResult(
+    invocation: ToolInvocation,
+    result: ToolExecutionResult,
+    reservationId: string | undefined,
+    fallbackModel: string,
+    batchContext: {
+      orderedPaths: string[]
+      cachedByIndex: Map<number, JsonObject>
+      uncachedIndices: number[]
+      policyHash: string
+      preprocessingVersion: string
+    },
+    cacheEnabled: boolean,
+    cacheTtlSeconds: number,
+  ): void {
+    if (!this.tokenManagement) return
+    if (result.terminal.type === 'TOOL_ERROR') {
+      this.tokenManagement.budget.release(reservationId)
+      return
+    }
+    const data = result.terminal.data
+    const rawResults = Array.isArray(data.results) ? data.results : []
+    const rawFailures = Array.isArray(data.failures) ? data.failures : []
+    let geminiCalls = 0
+    let geminiKnownTotal = 0
+    let anyUnknownGeminiUsage = false
+    let localSkipped = 0
+
+    for (const entry of rawResults) {
+      if (!isJsonObject(entry)) continue
+      const source = typeof entry.source === 'string' ? entry.source : 'unknown'
+      if (source === 'local_rule' || source === 'manual') {
+        localSkipped += 1
+      } else if (source === 'gemini') {
+        geminiCalls += 1
+        const usageObj = isJsonObject(entry.usage) ? entry.usage : undefined
+        const inputTokens = typeof usageObj?.inputTokens === 'number' ? usageObj.inputTokens : null
+        const outputTokens = typeof usageObj?.outputTokens === 'number' ? usageObj.outputTokens : null
+        const cachedInputTokens = typeof usageObj?.cachedInputTokens === 'number' ? usageObj.cachedInputTokens : null
+        const reasoningTokens = typeof usageObj?.reasoningTokens === 'number' ? usageObj.reasoningTokens : null
+        const totalTokens = typeof usageObj?.totalTokens === 'number'
+          ? usageObj.totalTokens
+          : (inputTokens !== null && outputTokens !== null ? inputTokens + outputTokens : null)
+        const usageSource = totalTokens !== null ? 'provider' : 'unknown'
+        if (totalTokens === null) anyUnknownGeminiUsage = true
+        else geminiKnownTotal += totalTokens
+        this.tokenManagement.usage.record({
+          requestId: typeof entry.requestId === 'string' ? entry.requestId : `${invocation.traceId}_${randomUUID()}`,
+          workspaceId: invocation.workspaceId,
+          runId: invocation.runId,
+          traceId: invocation.traceId,
+          agentRole: invocation.agent,
+          provider: 'gemini',
+          model: typeof entry.model === 'string' ? entry.model : fallbackModel,
+          inputTokens,
+          outputTokens,
+          cachedInputTokens,
+          reasoningTokens,
+          totalTokens,
+          usageSource,
+          durationMs: result.durationMs,
+        })
+      }
+
+      if (cacheEnabled && typeof entry.imageSha256 === 'string' && (source === 'gemini' || source === 'local_rule') && typeof entry.decision === 'string') {
+        this.tokenManagement.cache.storeDecision({
+          workspaceId: invocation.workspaceId,
+          imageSha256: entry.imageSha256,
+          model: fallbackModel,
+          promptVersion: VISION_PROMPT_VERSION,
+          policyHash: batchContext.policyHash,
+          preprocessingVersion: batchContext.preprocessingVersion,
+        }, {
+          decision: entry.decision,
+          reason: typeof entry.reason === 'string' ? entry.reason : '',
+          confidence: typeof entry.confidence === 'number' ? entry.confidence : null,
+          source,
+          ttlSeconds: cacheTtlSeconds,
+        })
+      }
+    }
+
+    if (localSkipped > 0) {
+      this.events.emit('LLM_SKIPPED', {
+        workspaceId: invocation.workspaceId,
+        runId: invocation.runId,
+        traceId: invocation.traceId,
+      }, {
+        tool: 'vision_triage',
+        reason: `Resolved ${localSkipped} batch images locally without calling Gemini`,
+      })
+    }
+
+    if (geminiCalls === 0) {
+      this.tokenManagement.budget.release(reservationId)
+    } else {
+      this.tokenManagement.budget.settle(reservationId, anyUnknownGeminiUsage ? null : geminiKnownTotal)
+    }
+
+    const mappedFailures: JsonObject[] = rawFailures.map((item) => {
+      if (!isJsonObject(item)) return { message: String(item) }
+      const localIndex = typeof item.index === 'number' ? item.index : undefined
+      const originalIndex = localIndex !== undefined ? batchContext.uncachedIndices[localIndex] : undefined
+      return originalIndex !== undefined ? { ...item, index: originalIndex } : item
+    })
+    result.terminal.data = buildMergedVisionBatchPayload(
+      batchContext.orderedPaths,
+      batchContext.cachedByIndex,
+      batchContext.uncachedIndices.map((originalIndex, pos) => ({
+        originalIndex,
+        value: isJsonObject(rawResults[pos]) ? (rawResults[pos] as JsonObject) : null,
+      })),
+      mappedFailures,
+      result.durationMs,
+      typeof data.concurrency === 'number' ? data.concurrency : 0,
+    )
+  }
 }
 
 async function preparePythonRuntimeEnvironment(workspaceRoot: string, workspaceEnv: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv> {
@@ -473,6 +690,99 @@ async function preparePythonRuntimeEnvironment(workspaceRoot: string, workspaceE
     MPLCONFIGDIR: matplotlibDir,
     YOLO_CONFIG_DIR: ultralyticsDir,
     MLOPS_SERIAL_DATASET_SCAN: '1',
+  }
+}
+
+function buildVisionPolicyPayload(
+  tmConfig: ReturnType<typeof resolveTokenManagementConfig>,
+  preprocessingVersion: string,
+): JsonObject {
+  return {
+    localQualityGate: tmConfig.vision.localQualityGate,
+    maxInferenceDim: tmConfig.vision.maxInferenceDim,
+    inferenceJpegQuality: tmConfig.vision.inferenceJpegQuality,
+    blurRejectThreshold: tmConfig.vision.blurRejectThreshold,
+    blurUncertainThreshold: tmConfig.vision.blurUncertainThreshold,
+    nearDuplicateHammingThreshold: tmConfig.vision.nearDuplicateHammingThreshold,
+    uncertainAction: tmConfig.vision.uncertainAction,
+    maxOutputTokens: tmConfig.execution.maxOutputTokensPerCall,
+    promptVersion: VISION_PROMPT_VERSION,
+    preprocessingVersion,
+  }
+}
+
+const VISION_BATCH_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.heic', '.heif'])
+
+async function resolveVisionBatchPaths(input: JsonObject): Promise<string[]> {
+  if (Array.isArray(input.imagePaths)) {
+    return input.imagePaths.map((item) => String(item))
+  }
+  if (typeof input.sourceDir === 'string' && input.sourceDir.length > 0) {
+    const collected: string[] = []
+    const walk = async (dir: string): Promise<void> => {
+      const entries = await readdir(dir, { withFileTypes: true })
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) await walk(full)
+        else if (entry.isFile() && VISION_BATCH_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
+          collected.push(full)
+        }
+      }
+    }
+    await walk(input.sourceDir)
+    return collected.sort((left, right) => left.localeCompare(right))
+  }
+  return []
+}
+
+function buildMergedVisionBatchPayload(
+  orderedPaths: string[],
+  cachedByIndex: Map<number, JsonObject>,
+  uncachedResults: Array<{ originalIndex: number; value: JsonObject | null }>,
+  failures: JsonObject[],
+  durationMs: number,
+  concurrency: number,
+): JsonObject {
+  const merged: Array<JsonObject | null> = new Array(orderedPaths.length).fill(null)
+  for (const [idx, value] of cachedByIndex) merged[idx] = value
+  for (const item of uncachedResults) merged[item.originalIndex] = item.value
+
+  const keptPaths: string[] = []
+  const rejectedPaths: string[] = []
+  const borderlinePaths: string[] = []
+  let cacheHitCount = 0
+  let llmSkippedCount = 0
+
+  for (const item of merged) {
+    if (!item) continue
+    const decision = typeof item.decision === 'string' ? item.decision : undefined
+    const targetPath = typeof item.routedPath === 'string'
+      ? item.routedPath
+      : (typeof item.imagePath === 'string' ? item.imagePath : undefined)
+    if (decision === 'KEPT' && targetPath) keptPaths.push(targetPath)
+    else if (decision === 'REJECTED' && targetPath) rejectedPaths.push(targetPath)
+    else if (decision === 'BORDERLINE' && targetPath) borderlinePaths.push(targetPath)
+    if (item.cacheHit === true) cacheHitCount += 1
+    if (item.cacheHit === true || item.source === 'local_rule' || item.source === 'manual') llmSkippedCount += 1
+  }
+
+  return {
+    mode: 'batch',
+    totalCount: orderedPaths.length,
+    keptCount: keptPaths.length,
+    rejectedCount: rejectedPaths.length,
+    borderlineCount: borderlinePaths.length,
+    errorCount: failures.length,
+    cacheHitCount,
+    llmSkippedCount,
+    complete: failures.length === 0,
+    concurrency,
+    durationMs,
+    keptPaths,
+    rejectedPaths,
+    borderlinePaths,
+    results: merged,
+    failures,
   }
 }
 

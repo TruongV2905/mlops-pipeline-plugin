@@ -5,17 +5,29 @@ import io
 import json
 import os
 import shutil
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from common import ToolError, guard_path, run
+from common import ToolError, guard_path, run, sha256_file
 
 VALID_DECISIONS = {"KEPT", "REJECTED", "BORDERLINE"}
 GATE_MAP = {"KEPT": "ACCEPT", "REJECTED": "REJECT", "BORDERLINE": "UNCERTAIN"}
+SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif"}
+DEFAULT_CONCURRENCY = 4
+MAX_CONCURRENCY = 16
+MAX_BATCH_ITEMS = 512
 
 
 def triage(_request, data):
-    image_path = guard_path(data["workspaceRoot"], data["imagePath"])
+    if data.get("imagePath"):
+        image_path = guard_path(data["workspaceRoot"], data["imagePath"])
+        return triage_one(data, image_path)
+    return triage_batch(data)
+
+
+def triage_one(data: dict, image_path: Path) -> dict:
     provider = data["provider"]
     context = data["context"]
     policy = data.get("visionPolicy") or {}
@@ -60,6 +72,104 @@ def triage(_request, data):
         result["gateMode"] = gate_mode
         return attach_routing(data, image_path, result)
     raise ToolError("INVALID_PROVIDER", "provider must be auto, gemini, local_rule, or manual")
+
+
+def triage_batch(data: dict, worker=None) -> dict:
+    image_paths = resolve_batch_images(data)
+    if len(image_paths) > MAX_BATCH_ITEMS:
+        raise ToolError("TRIAGE_BATCH_TOO_LARGE", f"Batch vision_triage is limited to {MAX_BATCH_ITEMS} images")
+    concurrency = parse_concurrency(data.get("concurrency", DEFAULT_CONCURRENCY))
+    workers = min(concurrency, max(1, len(image_paths)))
+    started = time.monotonic()
+    run_worker = worker or triage_one
+
+    results: list[dict | None] = [None] * len(image_paths)
+    failures: list[dict] = []
+
+    def invoke(index: int, image_path: Path):
+        if not image_path.is_file():
+            raise ToolError("IMAGE_NOT_FOUND", "Input image does not exist")
+        image_sha256 = sha256_file(image_path, 200 * 1024 * 1024)
+        res = run_worker(data, image_path)
+        return index, {
+            **res,
+            "imagePath": str(image_path),
+            "imageSha256": image_sha256,
+        }
+
+    if image_paths:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="vision-triage") as executor:
+            futures = {executor.submit(invoke, index, item): (index, item) for index, item in enumerate(image_paths)}
+            for future in as_completed(futures):
+                index, item = futures[future]
+                try:
+                    _, outcome = future.result()
+                    results[index] = outcome
+                except ToolError as exc:
+                    failures.append({"index": index, "imagePath": str(item), "code": exc.code, "message": str(exc)})
+                except Exception as exc:
+                    failures.append({"index": index, "imagePath": str(item), "code": "TRIAGE_FAILED", "message": str(exc)})
+
+    failures.sort(key=lambda item: item["index"])
+    kept_paths = []
+    rejected_paths = []
+    borderline_paths = []
+    llm_skipped_count = 0
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        decision = item.get("decision")
+        final_path = item.get("routedPath") or item.get("imagePath")
+        if decision == "KEPT" and isinstance(final_path, str):
+            kept_paths.append(final_path)
+        elif decision == "REJECTED" and isinstance(final_path, str):
+            rejected_paths.append(final_path)
+        elif decision == "BORDERLINE" and isinstance(final_path, str):
+            borderline_paths.append(final_path)
+        if item.get("source") in ("local_rule", "manual"):
+            llm_skipped_count += 1
+
+    return {
+        "mode": "batch",
+        "totalCount": len(image_paths),
+        "keptCount": len(kept_paths),
+        "rejectedCount": len(rejected_paths),
+        "borderlineCount": len(borderline_paths),
+        "errorCount": len(failures),
+        "llmSkippedCount": llm_skipped_count,
+        "complete": not failures,
+        "concurrency": workers if image_paths else 0,
+        "durationMs": round((time.monotonic() - started) * 1000),
+        "keptPaths": kept_paths,
+        "rejectedPaths": rejected_paths,
+        "borderlinePaths": borderline_paths,
+        "results": results,
+        "failures": failures,
+    }
+
+
+def resolve_batch_images(data: dict) -> list[Path]:
+    raw_paths = data.get("imagePaths")
+    source_dir_raw = data.get("sourceDir")
+    if raw_paths is not None:
+        if not isinstance(raw_paths, list):
+            raise ToolError("TRIAGE_BATCH_INVALID", "imagePaths must be an array")
+        return [guard_path(data["workspaceRoot"], item) for item in raw_paths]
+    if isinstance(source_dir_raw, str) and source_dir_raw:
+        source_dir = guard_path(data["workspaceRoot"], source_dir_raw)
+        if not source_dir.is_dir():
+            raise ToolError("SOURCE_NOT_DIRECTORY", "vision_triage sourceDir must be a directory")
+        return sorted(
+            item for item in source_dir.rglob("*")
+            if item.is_file() and item.suffix.casefold() in SUPPORTED_EXTENSIONS
+        )
+    raise ToolError("TRIAGE_BATCH_INVALID", "Provide imagePath, imagePaths, or sourceDir")
+
+
+def parse_concurrency(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_CONCURRENCY:
+        raise ToolError("TRIAGE_BATCH_INVALID", f"concurrency must be an integer from 1 to {MAX_CONCURRENCY}")
+    return value
 
 
 def assess_local_quality(image_path: Path, policy: dict | None = None):
