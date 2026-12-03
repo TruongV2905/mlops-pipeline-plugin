@@ -1,7 +1,14 @@
 from __future__ import annotations
 
+import contextlib
 import json
+<<<<<<< Updated upstream
 import os
+=======
+import shutil
+import sys
+import uuid
+>>>>>>> Stashed changes
 from pathlib import Path
 
 from common import ToolError, guard_path, require_env, run, sha256_file
@@ -11,13 +18,14 @@ def dispatch(_request, data):
     action = data["action"]
     if action == "verify_batch":
         return verify_batch(data)
-    project = get_project(data)
-    if action == "upload":
-        return upload(project, data)
-    if action == "generate_version":
-        return generate_version(project, data)
-    if action == "export_yolo":
-        return export_yolo(project, data)
+    with contextlib.redirect_stdout(sys.stderr):
+        project = get_project(data)
+        if action == "upload":
+            return upload(project, data)
+        if action == "generate_version":
+            return generate_version(project, data)
+        if action == "export_yolo":
+            return export_yolo(project, data)
     raise ToolError("UNKNOWN_ACTION", f"Unsupported Roboflow action {action}")
 
 
@@ -105,7 +113,18 @@ def generate_version(project, data):
         version = project.generate_version(data["settings"])
     except Exception as exc:
         raise ToolError("ROBOFLOW_VERSION_FAILED", "Roboflow dataset version generation failed", {"error": str(exc)}) from exc
+<<<<<<< Updated upstream
     version_id = getattr(version, "version", None) or getattr(version, "id", None) or _remote_id(version)
+=======
+    if isinstance(version, (int, str)) and not isinstance(version, bool):
+        version_id = str(version).strip()
+    elif isinstance(version, dict):
+        version_id = version.get("version") or version.get("id") or _remote_id(version)
+    else:
+        version_id = getattr(version, "version", None) or getattr(version, "id", None) or _remote_id(version)
+    if version_id is None or str(version_id).casefold() == "none":
+        raise ToolError("ROBOFLOW_VERSION_ID_MISSING", "Roboflow created a version but did not return a usable version ID")
+>>>>>>> Stashed changes
     return {
         "source": "roboflow-python-sdk", "versionId": str(version_id), "batchId": data["batchId"],
         "evidenceSha256": sha256_file(evidence), "previousDataRetention": "SDK_PROJECT_VERSION_SEMANTICS_NOT_COUNT_VERIFIED",
