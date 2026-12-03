@@ -150,7 +150,8 @@ Quy tắc cấu hình:
 Có thể đặt `.env` dùng chung tại root (`C:\mlops-workspaces\.env`) và/hoặc `.env` riêng ngay trong thư mục của từng workspace (`C:\mlops-workspaces\<workspaceId>\.env`):
 
 ```dotenv
-PYTHON_EXECUTABLE=py
+# Để trống để tự dò <workspaceRoot>/.venv hoặc <pluginRoot>/.venv trước khi fallback sang py/python
+# PYTHON_EXECUTABLE=
 MLOPS_STATE_PATH=.mlops/state.sqlite
 MLOPS_RUNTIME_AGENT_ROLE=data-agent
 GEMINI_API_KEY=
@@ -472,9 +473,9 @@ Trong DSH (mô hình Install → Configure → Enable → Use):
 
 1. Cài `mlops-pipeline-plugin` từ DSH UI hoặc `dsh plugin --profile web add ...`.
 2. Bật component (không còn bị chặn bởi `workspaceRoot` bắt buộc lúc mới cài).
-3. Nếu chưa cấu hình `workspaceRoot` trong `cordis.yml` / `MLOPS_WORKSPACE_ROOT`, người dùng gọi lần lượt các tool onboarding ngay trong DSH chat mà không cần CLI: `mlops_onboarding_status` → `configure_workspace_root` → `init_workspace` → (tùy chọn) `bootstrap_python_env({ confirm: true })` → `create_run`.
+3. Nếu chưa cấu hình `workspaceRoot` trong `cordis.yml` / `MLOPS_WORKSPACE_ROOT`, người dùng gọi lần lượt các tool onboarding ngay trong DSH chat mà không cần CLI: `mlops_onboarding_status` → `configure_workspace_root` → `init_workspace` (có thể truyền `confirmPythonBootstrap: true` để kiểm tra/tạo `.venv`, kiểm tra dependencies từng nghiệp vụ, probe CPU/GPU/RAM và trả trạng thái sẵn sàng cho UI trong một bước) → `create_run`.
 4. Nếu admin đã khóa `workspaceRoot` qua DSH `cordis.yml` hoặc `MLOPS_WORKSPACE_ROOT`, `configure_workspace_root` sẽ bị từ chối (`WORKSPACE_ROOT_LOCKED`).
-5. Có thể để trống `statePath`, `pythonExecutable` và `runtimeAgentRole`: Python tự động dò `<workspaceRoot>/.venv` hoặc `<pluginRoot>/.venv` trước khi fallback sang `py`/`python`.
+5. Có thể để trống `statePath`, `pythonExecutable` và `runtimeAgentRole`: Python tự động dò `<workspaceRoot>/.venv` hoặc `<pluginRoot>/.venv` trước khi fallback sang `py`/`python`. Nếu `uv` đã cài sẵn, `bootstrap_python_env` có thể tạo `.venv` ngay cả khi `py` launcher chưa đăng ký interpreter.
 
 Để nạp build local bằng patch thay vì cài bundle, dùng cấu hình:
 

@@ -68,12 +68,13 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: "init_workspace",
     description:
-      "Create a complete workspace folder layout, config.yaml, AGENTS.md, and .env template for any detection domain.",
+      "Create a workspace and run the 7-step readiness flow: validate workspaceRoot, scaffold workspace layout, inspect .venv, optionally bootstrap Python dependencies when confirmPythonBootstrap=true, check per-capability dependencies, probe CPU/GPU/RAM hardware, and return UI-ready status.",
     script: "@core",
     action: "init_workspace",
     scope: "bootstrap",
     inputSchema: object(
       {
+        workspaceRoot: string("Optional workspace root directory when not locked by host configuration"),
         workspaceId: string("Workspace identifier without path separators"),
         domain: string("Domain label (e.g. oyster-mushroom, crop-disease, defect-inspection)"),
         classes: stringArray,
@@ -90,12 +91,15 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         maxImageSize: integer(64),
         minSamplesPerClass: integer(0),
         negativeImagesAllowed: boolean,
+        confirmPythonBootstrap: boolean,
+        pythonProfile: { type: "string", enum: ["core", "full", "gpu"] },
+        pythonTimeoutSeconds: integer(30, 1800),
       },
       ["workspaceId"],
     ),
     allowedAgents: ["data-agent", "trainer-agent", "evaluator-agent"],
     approvalPolicy: "never",
-    timeoutMs: 30_000,
+    timeoutMs: 600_000,
   },
   {
     name: "create_run",

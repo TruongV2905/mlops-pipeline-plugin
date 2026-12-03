@@ -6,7 +6,13 @@ import path from 'node:path'
 import test from 'node:test'
 import { mountDshTools, type DshContext } from '../../src/adapters/dsh.js'
 import { bootstrapPythonVirtualEnv, Config, getOnboardingStatus, hasRequiredProfileModules, listDiscoveredWorkspaces, resolvePythonExecutableInfo, runBoundedCommand } from '../../src/index.js'
-import { buildPythonInstallPlan, CUDA_TORCH_INDEX_URL, CUDA_TORCH_PACKAGES, extractProbeWarnings } from '../../src/bootstrap.js'
+import {
+  buildPythonInstallPlan,
+  createWorkspaceWithReadiness,
+  CUDA_TORCH_INDEX_URL,
+  CUDA_TORCH_PACKAGES,
+  extractProbeWarnings,
+} from '../../src/bootstrap.js'
 import { GuardrailError, ValidationError } from '../../src/errors.js'
 import { createWorkspace } from '../helpers.js'
 
@@ -318,5 +324,231 @@ test('bootstrapPythonVirtualEnv reuses an already-ready Python environment witho
   } finally {
     if (oldPy === undefined) delete process.env.PYTHON_EXECUTABLE
     else process.env.PYTHON_EXECUTABLE = oldPy
+  }
+})
+
+test('resolvePythonExecutableInfo falls back from unavailable env launcher to valid venv', async () => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'mlops-py-fallback-'))
+  const pluginRoot = path.join(temp, 'plugin')
+  const workspaceRoot = path.join(temp, 'ws')
+  const venvPy = process.platform === 'win32'
+    ? path.join(workspaceRoot, '.venv', 'Scripts', 'python.exe')
+    : path.join(workspaceRoot, '.venv', 'bin', 'python')
+  await mkdir(path.dirname(venvPy), { recursive: true })
+  await mkdir(path.join(pluginRoot, 'scripts'), { recursive: true })
+  // Copy node executable as a cross-platform runnable binary stub for `--version` probe.
+  const nodeBytes = await import('node:fs/promises').then((fs) => fs.readFile(process.execPath))
+  await writeFile(venvPy, nodeBytes, { mode: 0o755 })
+
+  const detected = resolvePythonExecutableInfo({
+    pluginRoot,
+    workspaceRoot,
+    processEnvExecutable: 'nonexistent-py-launcher-xyz',
+  })
+  assert.equal(detected.available, true)
+  assert.equal(detected.source, 'workspace-venv')
+  assert.equal(detected.executable, venvPy)
+})
+
+test('createWorkspaceWithReadiness runs 7-step check for cloud Drive workspace with and without bootstrap approval', async () => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'mlops-create-ws-flow-'))
+  const pluginRoot = path.join(temp, 'plugin')
+  const workspaceRoot = path.join(temp, 'workspaces')
+  await mkdir(path.join(pluginRoot, 'scripts'), { recursive: true })
+  await mkdir(path.join(pluginRoot, 'tools'), { recursive: true })
+  await writeFile(
+    path.join(pluginRoot, 'scripts', 'health_check.py'),
+    `const mode = process.execPath.toLowerCase().includes('.venv') || process.env.FAKE_HEALTH_READY === '1'
+console.log(JSON.stringify({
+  supportedPython: true,
+  modules: {
+    PIL: true,
+    pillow_heif: true,
+    'google.genai': mode,
+    googleapiclient: mode,
+    'google.auth': mode,
+    roboflow: mode,
+    ultralytics: mode,
+    psutil: mode,
+    yaml: true,
+  },
+  torch: { installed: mode, cudaBuild: mode ? '13.0' : null, cudaAvailable: mode },
+}))\n`,
+    'utf8',
+  )
+  await writeFile(
+    path.join(pluginRoot, 'tools', 'probe_hardware.py'),
+    `let raw = ''
+process.stdin.on('data', (c) => { raw += c })
+process.stdin.on('end', () => {
+  const req = JSON.parse(raw.trim())
+  console.log(JSON.stringify({
+    schemaVersion: '1.0',
+    type: 'TOOL_RESULT',
+    workspaceId: req.workspaceId,
+    runId: req.runId,
+    traceId: req.traceId,
+    timestamp: new Date().toISOString(),
+    data: {
+      source: 'local-hardware-probe',
+      cpu: { logicalCores: 16, physicalCores: 8 },
+      ramMb: 32768,
+      cudaAvailable: true,
+      torchInstalled: true,
+      torchCudaBuild: '13.0',
+      gpus: [{ index: 0, name: 'RTX Test GPU', vramMb: 12288 }],
+      physicalNvidiaGpus: [{ index: 0, name: 'RTX Test GPU', vramMb: 12288 }],
+      status: 'GPU_AVAILABLE',
+      warnings: [],
+      proposedConfig: { device: 0, batch: 16 },
+    },
+  }))
+})\n`,
+    'utf8',
+  )
+
+  const oldReady = process.env.FAKE_HEALTH_READY
+  const oldPy = process.env.PYTHON_EXECUTABLE
+  delete process.env.FAKE_HEALTH_READY
+  process.env.PYTHON_EXECUTABLE = process.execPath
+  try {
+    // Without confirmPythonBootstrap when Drive/training modules are missing
+    const incomplete = await createWorkspaceWithReadiness({
+      pluginRoot,
+      workspaceRoot,
+      initOptions: {
+        workspaceId: 'ganoderma',
+        domain: 'ganoderma',
+        classes: ['primordium', 'harvest_ready'],
+        mode: 'cloud',
+        driveFolderId: 'drive-folder-123',
+        roboflowWorkspaceId: 'rf-ws',
+        roboflowProjectId: 'rf-proj',
+      },
+      directPythonExecutable: process.execPath,
+      confirmPythonBootstrap: false,
+      pythonProfile: 'full',
+    })
+    assert.equal(incomplete.rootCheck.ok, true)
+    assert.equal(incomplete.rootCheck.writable, true)
+    assert.equal(incomplete.pythonEnv.bootstrapRequired, true)
+    assert.equal(incomplete.pythonEnv.bootstrapExecuted, false)
+    assert.equal(incomplete.dependencies.googleDrive.requiredForMode, true)
+    assert.equal(incomplete.dependencies.googleDrive.pythonReady, false)
+    assert.deepEqual(incomplete.dependencies.googleDrive.missingModules, ['googleapiclient', 'google.auth'])
+    assert.equal(incomplete.hardware.status, 'HARDWARE_PROBE_UNAVAILABLE')
+    assert.equal(incomplete.status, 'NEEDS_PYTHON_BOOTSTRAP')
+    assert.equal(incomplete.ready, false)
+
+    // Configure credentials and a ready plugin .venv -> Step 3 sees incomplete process-env, Step 4 triggers bootstrap & reuses plugin-venv
+    const pluginVenvPy = process.platform === 'win32'
+      ? path.join(pluginRoot, '.venv', 'Scripts', 'python.exe')
+      : path.join(pluginRoot, '.venv', 'bin', 'python')
+    await mkdir(path.dirname(pluginVenvPy), { recursive: true })
+    const nodeBytes = await import('node:fs/promises').then((fs) => fs.readFile(process.execPath))
+    await writeFile(pluginVenvPy, nodeBytes, { mode: 0o755 })
+    const wsDir = incomplete.workspace.root
+    await writeFile(path.join(wsDir, 'google-drive.json'), '{}', 'utf8')
+    await writeFile(
+      path.join(wsDir, '.env'),
+      [
+        'GOOGLE_APPLICATION_CREDENTIALS=google-drive.json',
+        'ROBOFLOW_API_KEY=rf_test',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+
+    const readyResult = await createWorkspaceWithReadiness({
+      pluginRoot,
+      workspaceRoot,
+      initOptions: {
+        workspaceId: 'ganoderma',
+        domain: 'ganoderma',
+        classes: ['primordium', 'harvest_ready'],
+        mode: 'cloud',
+        driveFolderId: 'drive-folder-123',
+        roboflowWorkspaceId: 'rf-ws',
+        roboflowProjectId: 'rf-proj',
+      },
+      confirmPythonBootstrap: true,
+      pythonProfile: 'full',
+    })
+    assert.equal(readyResult.pythonEnv.bootstrapExecuted, true)
+    assert.equal(readyResult.pythonEnv.source, 'plugin-venv')
+    assert.equal(readyResult.pythonEnv.profileReady, true)
+    assert.equal(readyResult.dependencies.googleDrive.ready, true)
+    assert.equal(readyResult.dependencies.roboflow.ready, true)
+    assert.equal(readyResult.hardware.status, 'GPU_AVAILABLE')
+    assert.equal(readyResult.hardware.trainingReady, true)
+    assert.equal(readyResult.hardware.cpu.logicalCores, 16)
+    assert.equal(readyResult.hardware.gpus[0]?.name, 'RTX Test GPU')
+    assert.equal(readyResult.status, 'READY')
+    assert.equal(readyResult.ready, true)
+  } finally {
+    if (oldReady === undefined) delete process.env.FAKE_HEALTH_READY
+    else process.env.FAKE_HEALTH_READY = oldReady
+    if (oldPy === undefined) delete process.env.PYTHON_EXECUTABLE
+    else process.env.PYTHON_EXECUTABLE = oldPy
+  }
+})
+
+test('DSH init_workspace supports workspaceRoot directly and returns 7-step readiness payload', async () => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'mlops-dsh-init-direct-'))
+  const wsRoot = path.join(temp, 'workspaces')
+  const bootstrapPath = path.join(temp, 'bootstrap.json')
+  const { ctx, tools, dispose } = createFakeDshContext()
+
+  const oldRole = process.env.MLOPS_RUNTIME_AGENT_ROLE
+  const oldRoot = process.env.MLOPS_WORKSPACE_ROOT
+  const oldCompatRoot = process.env.WORKSPACE_ROOT
+  delete process.env.MLOPS_RUNTIME_AGENT_ROLE
+  delete process.env.MLOPS_WORKSPACE_ROOT
+  delete process.env.WORKSPACE_ROOT
+
+  try {
+    await mountDshTools(ctx, {
+      pluginRoot: process.cwd(),
+      pythonExecutable: process.execPath,
+      bootstrapPath,
+    })
+
+    const created = await tools.get('init_workspace')!.execute({
+      workspaceRoot: wsRoot,
+      workspaceId: 'ganoderma',
+      domain: 'ganoderma',
+      classes: ['primordium', 'harvest_ready'],
+      mode: 'cloud',
+      driveFolderId: 'folder-1',
+      roboflowWorkspaceId: 'rf-ws',
+      roboflowProjectId: 'rf-proj',
+    }, {}) as {
+      workspaceId: string
+      status: string
+      ready: boolean
+      rootCheck: { ok: boolean; workspaceRoot: string }
+      pythonEnv: { bootstrapRequired: boolean }
+      dependencies: { googleDrive: { requiredForMode: boolean } }
+      hardware: { cpu: { logicalCores: number } }
+      nextSteps: string[]
+    }
+
+    assert.equal(created.workspaceId, 'ganoderma')
+    assert.equal(created.rootCheck.ok, true)
+    assert.equal(created.rootCheck.workspaceRoot, path.resolve(wsRoot))
+    assert.equal(created.pythonEnv.bootstrapRequired, true)
+    assert.equal(created.dependencies.googleDrive.requiredForMode, true)
+    assert.ok(created.hardware.cpu.logicalCores >= 1)
+    assert.ok(created.nextSteps.length > 0)
+    assert.equal(created.ready, false)
+    assert.equal(created.status, 'NEEDS_PYTHON_BOOTSTRAP')
+  } finally {
+    dispose()
+    if (oldRole === undefined) delete process.env.MLOPS_RUNTIME_AGENT_ROLE
+    else process.env.MLOPS_RUNTIME_AGENT_ROLE = oldRole
+    if (oldRoot === undefined) delete process.env.MLOPS_WORKSPACE_ROOT
+    else process.env.MLOPS_WORKSPACE_ROOT = oldRoot
+    if (oldCompatRoot === undefined) delete process.env.WORKSPACE_ROOT
+    else process.env.WORKSPACE_ROOT = oldCompatRoot
   }
 })

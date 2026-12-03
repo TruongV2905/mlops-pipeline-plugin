@@ -15,8 +15,8 @@ Follow this deterministic lifecycle when operating `mlops-pipeline-plugin`:
 
 1. Call `mlops_onboarding_status()` to check `workspaceRoot`, `python`, discovered `workspaces`, `activeRole`, and `docs`.
 2. If `status === "NEEDS_WORKSPACE_ROOT"`, call `configure_workspace_root({ workspaceRoot })`.
-3. If no valid workspace exists yet, call `init_workspace({ workspaceId, domain, classes, mode })`.
-4. If Python dependencies are missing, call `bootstrap_python_env({ confirm: true, profile: "core" | "full" })` (reuses ready `.venv` or `py` automatically unless `force: true`).
+3. If no valid workspace exists yet, call `init_workspace({ workspaceId, domain, classes, mode, confirmPythonBootstrap: true, pythonProfile: "core" | "full" | "gpu" })` to run the 7-step readiness flow (validate root, scaffold workspace, inspect `.venv`, bootstrap Python when approved, check per-capability dependencies, probe CPU/GPU/RAM, and return UI readiness).
+4. If Python dependencies were not bootstrapped yet during `init_workspace`, call `bootstrap_python_env({ confirm: true, profile: "core" | "full" })` (reuses ready `.venv` or `py` automatically unless `force: true`).
 5. Call `create_run({ workspaceId, runId? })` before calling any pipeline tool.
 
 ## 2. Pipeline Stages & Role Switching (No DSH Restart Needed)

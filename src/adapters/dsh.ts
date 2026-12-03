@@ -3,12 +3,14 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   bootstrapPythonVirtualEnv,
+  createWorkspaceWithReadiness,
   defaultBootstrapPath,
   getOnboardingStatus,
   listDiscoveredWorkspaces,
   loadBootstrapConfig,
   saveBootstrapRuntimeRole,
   saveBootstrapWorkspaceRoot,
+  type PythonBootstrapProfile,
 } from '../bootstrap.js'
 import type { AgentId, JsonObject, JsonSchema, JsonValue, RunStage, RuntimeRoleMode, WorkspaceMode } from '../contracts.js'
 import { filterNonEmptyEnv, loadEnvFile } from '../env-file.js'
@@ -18,7 +20,7 @@ import { createPluginCore } from '../index.js'
 import { validateSchema } from '../schema-validator.js'
 import { TOOL_DEFINITIONS } from '../tool-catalog.js'
 import { compactToolOutput, renderContextBundlePrompt } from '../token-management/index.js'
-import { initWorkspace, resolveTokenManagementConfig, type InitWorkspaceOptions } from '../workspace.js'
+import { resolveTokenManagementConfig, type InitWorkspaceOptions } from '../workspace.js'
 
 interface DshToolExecution { signal?: AbortSignal }
 interface DshToolsService {
@@ -276,6 +278,63 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
               }
               return switchRoleMode(requested)
             }
+            if (definition.action === 'init_workspace') {
+              const requestedRoot = typeof args.workspaceRoot === 'string' && args.workspaceRoot.trim()
+                ? path.resolve(args.workspaceRoot.trim())
+                : undefined
+              if (requestedRoot) {
+                if (lockedWorkspaceRoot && normalizeSlashLower(requestedRoot) !== normalizeSlashLower(path.resolve(lockedWorkspaceRoot))) {
+                  throw new GuardrailError('WORKSPACE_ROOT_LOCKED', 'workspaceRoot is locked by host configuration or environment')
+                }
+                if (!lockedWorkspaceRoot && (!activeWorkspaceRoot || normalizeSlashLower(requestedRoot) !== normalizeSlashLower(path.resolve(activeWorkspaceRoot)))) {
+                  const saved = await saveBootstrapWorkspaceRoot(requestedRoot, pluginRoot, bootstrapPath)
+                  core?.close()
+                  activeWorkspaceRoot = saved.workspaceRoot
+                  core = await initCoreForRoot(activeWorkspaceRoot, activeRoleMode)
+                }
+              }
+              if (!activeWorkspaceRoot || !core) {
+                throw new ValidationError('workspaceRoot is not configured yet; call configure_workspace_root first or provide workspaceRoot')
+              }
+              const initOptions = buildInitOptions(args)
+              const pythonProfile: PythonBootstrapProfile = args.pythonProfile === 'core' || args.pythonProfile === 'gpu' ? args.pythonProfile : 'full'
+              const flow = await createWorkspaceWithReadiness({
+                pluginRoot,
+                workspaceRoot: activeWorkspaceRoot,
+                workspaceRootLocked: Boolean(lockedWorkspaceRoot),
+                initOptions,
+                ...(config.pythonExecutable ? { directPythonExecutable: config.pythonExecutable } : {}),
+                confirmPythonBootstrap: args.confirmPythonBootstrap === true,
+                pythonProfile,
+                ...(typeof args.pythonTimeoutSeconds === 'number' ? { pythonTimeoutMs: args.pythonTimeoutSeconds * 1000 } : {}),
+                ...(exec.signal ? { signal: exec.signal } : {}),
+              })
+              if (flow.pythonEnv.bootstrapExecuted) {
+                core.close()
+                core = await initCoreForRoot(activeWorkspaceRoot, activeRoleMode)
+              }
+              core.store.upsertWorkspace(flow.workspace.id, flow.workspace.root, flow.workspace.config)
+              activeContextWorkspaceId = flow.workspace.id
+              activeContextRunId = undefined
+              await refreshRuntimeSystemPrompt()
+              return {
+                workspaceId: flow.workspace.id,
+                root: flow.workspace.root,
+                domain: flow.workspace.config.domain,
+                classes: flow.workspace.config.classes,
+                mode: flow.workspace.config.mode,
+                createdDirectories: flow.createdDirectories,
+                createdFiles: flow.createdFiles,
+                skippedFiles: flow.skippedFiles,
+                ready: flow.ready,
+                status: flow.status,
+                rootCheck: flow.rootCheck,
+                pythonEnv: flow.pythonEnv,
+                dependencies: flow.dependencies,
+                hardware: flow.hardware,
+                nextSteps: flow.nextSteps,
+              }
+            }
             if (!activeWorkspaceRoot || !core) {
               throw new ValidationError('workspaceRoot is not configured yet; call configure_workspace_root first')
             }
@@ -300,24 +359,6 @@ export async function mountDshTools(ctx: DshContext, config: PluginConfig = {}):
               return {
                 workspaceRoot: activeWorkspaceRoot,
                 workspaces: await listDiscoveredWorkspaces(activeWorkspaceRoot),
-              }
-            }
-            if (definition.action === 'init_workspace') {
-              const initOptions = buildInitOptions(args)
-              const created = await initWorkspace(activeWorkspaceRoot, initOptions)
-              core.store.upsertWorkspace(created.workspace.id, created.workspace.root, created.workspace.config)
-              activeContextWorkspaceId = created.workspace.id
-              activeContextRunId = undefined
-              await refreshRuntimeSystemPrompt()
-              return {
-                workspaceId: created.workspace.id,
-                root: created.workspace.root,
-                domain: created.workspace.config.domain,
-                classes: created.workspace.config.classes,
-                mode: created.workspace.config.mode,
-                createdDirectories: created.createdDirectories,
-                createdFiles: created.createdFiles,
-                skippedFiles: created.skippedFiles,
               }
             }
             if (definition.action === 'create_run') {

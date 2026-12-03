@@ -1,5 +1,7 @@
 import { readFile } from 'node:fs/promises'
-import { createPluginCore, initWorkspace, type InitWorkspaceOptions } from './index.js'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { createPluginCore, createWorkspaceWithReadiness, type InitWorkspaceOptions, type PythonBootstrapProfile } from './index.js'
 import { hashApprovalConfig } from '../guardrails/approval_gate.js'
 import type { JsonValue, WorkspaceMode } from './contracts.js'
 
@@ -9,7 +11,20 @@ const args = parseArgs(rest)
 async function main(): Promise<void> {
   const workspaceRoot = required('workspace-root')
   if (command === 'init-workspace') {
-    const result = await initWorkspace(workspaceRoot, parseInitOptions())
+    const profileRaw = args.get('python-profile')
+    if (profileRaw !== undefined && profileRaw !== 'core' && profileRaw !== 'full' && profileRaw !== 'gpu') {
+      throw new Error('--python-profile must be core, full, or gpu')
+    }
+    const result = await createWorkspaceWithReadiness({
+      pluginRoot: path.resolve(fileURLToPath(new URL('../..', import.meta.url))),
+      workspaceRoot,
+      initOptions: parseInitOptions(),
+      ...(process.env.PYTHON_EXECUTABLE ? { directPythonExecutable: process.env.PYTHON_EXECUTABLE } : {}),
+      ...(args.get('confirm-python-bootstrap') !== undefined
+        ? { confirmPythonBootstrap: parseBooleanArg('confirm-python-bootstrap') }
+        : {}),
+      ...(profileRaw ? { pythonProfile: profileRaw as PythonBootstrapProfile } : {}),
+    })
     const core = await createPluginCore({
       workspaceRoot,
       runtimeAgentRole: 'data-agent',
@@ -30,6 +45,13 @@ async function main(): Promise<void> {
       createdDirectories: result.createdDirectories,
       createdFiles: result.createdFiles,
       skippedFiles: result.skippedFiles,
+      ready: result.ready,
+      status: result.status,
+      rootCheck: result.rootCheck,
+      pythonEnv: result.pythonEnv,
+      dependencies: result.dependencies,
+      hardware: result.hardware,
+      nextSteps: result.nextSteps,
     }, null, 2))
     return
   }

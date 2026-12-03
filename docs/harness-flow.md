@@ -32,8 +32,8 @@ flowchart LR
 ### Bước 1 — Onboarding (Bootstrap tools, chạy được ở mọi role)
 1. `mlops_onboarding_status()` — kiểm tra `workspaceRoot`, Python readiness, workspaces đã có, và `activeRole`.
 2. Nếu `status === "NEEDS_WORKSPACE_ROOT"`: gọi `configure_workspace_root({ workspaceRoot })`.
-3. Nếu chưa có workspace: gọi `init_workspace({ workspaceId, domain, classes, mode, ... })` để tạo cấu trúc thư mục, `config.yaml`, `AGENTS.md`, và `.env`.
-4. Nếu Python chưa đủ gói: gọi `bootstrap_python_env({ confirm: true, profile: "core" | "full" | "gpu" })`.
+3. Nếu chưa có workspace: gọi `init_workspace({ workspaceId, domain, classes, mode, confirmPythonBootstrap: true, pythonProfile: "core" | "full" | "gpu" })`. Tool thực hiện đủ 7 bước: kiểm tra `workspaceRoot`, khởi tạo cấu trúc thư mục/`config.yaml`/`AGENTS.md`/`.env`, kiểm tra `.venv`, tự động gọi `bootstrap_python_env` nếu môi trường chưa đủ và `confirmPythonBootstrap: true`, kiểm tra dependencies theo từng nghiệp vụ (local, Google Drive, Gemini, Roboflow, audit, training), probe CPU/GPU/RAM trước khi training, và trả trạng thái sẵn sàng (`ready`, `status`, `rootCheck`, `pythonEnv`, `dependencies`, `hardware`, `nextSteps`) cho giao diện.
+4. Nếu chưa truyền `confirmPythonBootstrap: true` hoặc cần nâng cấp sang GPU/full sau: gọi `bootstrap_python_env({ confirm: true, profile: "core" | "full" | "gpu" })`.
    - Mặc định `reuseExisting: true`: tự tái sử dụng `<workspaceRoot>/.venv`, `PYTHON_EXECUTABLE`, `<pluginRoot>/.venv`, hoặc `py` nếu đã đủ gói cho `profile` (tránh tải lại PyTorch/Ultralytics).
    - `full` tự phát hiện NVIDIA GPU: nếu có, bootstrap cài cặp CUDA `torch`/`torchvision` đã pin trước Ultralytics; `gpu` bắt buộc môi trường sau cài phải có CUDA khả dụng.
 5. `create_run({ workspaceId, runId? })` — khởi tạo run ở stage `DISCOVERED`.

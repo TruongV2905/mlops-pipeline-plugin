@@ -4,11 +4,11 @@ import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type { RuntimeRoleMode } from './contracts.js'
-import { loadEnvFile } from './env-file.js'
+import { filterNonEmptyEnv, loadEnvFile, resolveEnvPath, resolveEnvPaths } from './env-file.js'
 import { GuardrailError, PluginError, ValidationError } from './errors.js'
-import { killProcessTree } from './python-runner.js'
+import { killProcessTree, PythonRunner } from './python-runner.js'
 import { redactText } from './redaction.js'
-import { WorkspaceRegistry } from './workspace.js'
+import { initWorkspace, type InitWorkspaceOptions, type ResolvedWorkspace, WorkspaceRegistry } from './workspace.js'
 
 const CORE_PYTHON_PACKAGES = [
   'Pillow==13.0.0',
@@ -87,6 +87,78 @@ export interface OnboardingStatusReport {
   workspaceRootLocked: boolean
   python: PythonProbeResult
   workspaces: DiscoveredWorkspaceSummary[]
+  nextSteps: string[]
+}
+
+export interface RootCheckResult {
+  ok: boolean
+  workspaceRoot: string
+  writable: boolean
+  locked: boolean
+}
+
+export interface PythonEnvReadiness extends PythonProbeResult {
+  venvPath: string
+  venvExists: boolean
+  pluginVenvPath: string
+  pluginVenvExists: boolean
+  profile: PythonBootstrapProfile
+  profileReady: boolean
+  bootstrapRequired: boolean
+  bootstrapExecuted: boolean
+}
+
+export interface CapabilityDependencyStatus {
+  ready: boolean
+  pythonReady: boolean
+  configReady: boolean
+  requiredForMode: boolean
+  missingModules: string[]
+  missingConfig: string[]
+}
+
+export interface WorkspaceDependenciesReport {
+  localImages: CapabilityDependencyStatus
+  googleDrive: CapabilityDependencyStatus
+  geminiTriage: CapabilityDependencyStatus
+  roboflow: CapabilityDependencyStatus
+  datasetAudit: CapabilityDependencyStatus
+  training: CapabilityDependencyStatus
+}
+
+export interface HardwareGpuInfo {
+  index: number
+  name: string
+  vramMb: number
+}
+
+export interface HardwareReadinessReport {
+  source: string
+  cpu: { logicalCores: number | null; physicalCores: number | null }
+  ramMb: number
+  freeRamMb: number
+  cudaAvailable: boolean
+  torchInstalled: boolean
+  torchCudaBuild: string | null
+  gpus: HardwareGpuInfo[]
+  physicalNvidiaGpus: HardwareGpuInfo[]
+  status: string
+  trainingReady: boolean
+  warnings: string[]
+  proposedConfig: Record<string, unknown> | null
+}
+
+export interface CreateWorkspaceFlowResult {
+  workspace: ResolvedWorkspace
+  createdDirectories: string[]
+  createdFiles: string[]
+  skippedFiles: string[]
+  ready: boolean
+  status: 'READY' | 'NEEDS_PYTHON_BOOTSTRAP' | 'NEEDS_CONFIGURATION'
+  rootCheck: RootCheckResult
+  pythonEnv: PythonEnvReadiness
+  dependencies: WorkspaceDependenciesReport
+  hardware: HardwareReadinessReport
   nextSteps: string[]
 }
 
@@ -197,10 +269,16 @@ export function resolvePythonExecutableInfo(options: {
   healthEnvironment?: NodeJS.ProcessEnv
   profile?: PythonBootstrapProfile
 }): PythonProbeResult {
-  const candidates: Array<{ executable: string; source: PythonProbeResult['source'] }> = []
-  if (options.directExecutable?.trim()) {
-    candidates.push({ executable: options.directExecutable.trim(), source: 'direct-config' })
+  const probeOpts = {
+    ...(options.healthEnvironment ? { environment: options.healthEnvironment } : {}),
+    ...(options.profile ? { profile: options.profile } : {}),
   }
+  if (options.directExecutable?.trim()) {
+    const direct = options.directExecutable.trim()
+    return { ...probePython(direct, options.pluginRoot, probeOpts), source: 'direct-config' }
+  }
+
+  const candidates: Array<{ executable: string; source: PythonProbeResult['source'] }> = []
   if (options.processEnvExecutable?.trim()) {
     candidates.push({ executable: options.processEnvExecutable.trim(), source: 'process-env' })
   }
@@ -214,28 +292,29 @@ export function resolvePythonExecutableInfo(options: {
   const pluginVenv = venvPythonPath(options.pluginRoot)
   if (existsSync(pluginVenv)) candidates.push({ executable: pluginVenv, source: 'plugin-venv' })
 
-  if (candidates.length === 0) {
+  let firstCandidateResult: PythonProbeResult | undefined
+  for (const candidate of candidates) {
+    const probe = probePython(candidate.executable, options.pluginRoot, probeOpts)
+    const result: PythonProbeResult = { ...probe, source: candidate.source }
+    if (!firstCandidateResult) firstCandidateResult = result
+    if (probe.available) return result
+  }
+
+  const hasVenvCandidate = candidates.some((item) => item.source === 'workspace-venv' || item.source === 'plugin-venv')
+  if (!hasVenvCandidate) {
     const systemCandidates = process.platform === 'win32' ? ['py', 'python', 'python3'] : ['python3', 'python']
     for (const cmd of systemCandidates) {
-      const probe = probePython(cmd, options.pluginRoot, {
-        ...(options.healthEnvironment ? { environment: options.healthEnvironment } : {}),
-        ...(options.profile ? { profile: options.profile } : {}),
-      })
+      const probe = probePython(cmd, options.pluginRoot, probeOpts)
       if (probe.available) return { ...probe, source: 'system-probe' }
-    }
-    return {
-      executable: process.platform === 'win32' ? 'py' : 'python3',
-      source: 'fallback',
-      available: false,
     }
   }
 
-  const chosen = candidates[0]!
-  const probe = probePython(chosen.executable, options.pluginRoot, {
-    ...(options.healthEnvironment ? { environment: options.healthEnvironment } : {}),
-    ...(options.profile ? { profile: options.profile } : {}),
-  })
-  return { ...probe, source: chosen.source }
+  if (firstCandidateResult) return firstCandidateResult
+  return {
+    executable: process.platform === 'win32' ? 'py' : 'python3',
+    source: 'fallback',
+    available: false,
+  }
 }
 
 export function probePython(
@@ -408,22 +487,21 @@ export async function getOnboardingStatus(options: {
 
 async function loadHealthEnvironment(workspaceRoot: string): Promise<NodeJS.ProcessEnv> {
   const merged: NodeJS.ProcessEnv = { ...process.env }
-  const mergeFile = async (filePath: string) => {
+  const mergeFile = async (filePath: string, baseDir: string) => {
     try {
-      const values = await loadEnvFile(filePath)
-      for (const [key, value] of Object.entries(values)) {
-        if (value.trim()) merged[key] = value.trim()
-      }
+      const values = resolveEnvPaths(filterNonEmptyEnv(await loadEnvFile(filePath)), baseDir)
+      Object.assign(merged, values)
     } catch {
       // Workspace discovery reports malformed/unreadable env files separately.
     }
   }
-  await mergeFile(path.join(workspaceRoot, '.env'))
+  await mergeFile(path.join(workspaceRoot, '.env'), workspaceRoot)
   if (!existsSync(workspaceRoot)) return merged
   const entries = await readdir(workspaceRoot, { withFileTypes: true })
   for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
     if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'node_modules') continue
-    await mergeFile(path.join(workspaceRoot, entry.name, '.env'))
+    const wsDir = path.join(workspaceRoot, entry.name)
+    await mergeFile(path.join(wsDir, '.env'), wsDir)
   }
   return merged
 }
@@ -600,11 +678,8 @@ export async function bootstrapPythonVirtualEnv(options: {
   }
 
   const baseExec = typeof base === 'string' ? base : base.executable
-  if (typeof base !== 'string' && !base.available) {
-    throw new PluginError('PYTHON_NOT_FOUND', `No Python >= 3.11 interpreter found (probed ${baseExec})`)
-  }
-
-  const resolvedBaseExec = resolveActualPythonExecutable(baseExec) ?? baseExec
+  const baseAvailable = typeof base === 'string' ? true : base.available
+  const resolvedBaseExec = baseAvailable ? (resolveActualPythonExecutable(baseExec) ?? baseExec) : undefined
   const pipCacheDir = options.pipCacheDir?.trim()
     || process.env.PIP_CACHE_DIR?.trim()
     || path.join(os.homedir(), '.mlops-pipeline', 'pip-cache')
@@ -616,7 +691,7 @@ export async function bootstrapPythonVirtualEnv(options: {
     const installedWithUv = await tryBootstrapWithUv({
       targetVenv,
       venvPython,
-      baseExec: resolvedBaseExec,
+      pythonTarget: resolvedBaseExec ?? '>=3.11',
       reqPath,
       profile,
       cuda: cudaEnabled,
@@ -629,6 +704,10 @@ export async function bootstrapPythonVirtualEnv(options: {
       const probe = probePython(venvPython, options.pluginRoot, { profile })
       return finalizeProbe(probe, 'workspace-venv', false, 'uv')
     }
+  }
+
+  if (!resolvedBaseExec) {
+    throw new PluginError('PYTHON_NOT_FOUND', `No Python >= 3.11 interpreter found (probed ${baseExec})`)
   }
 
   if (!existsSync(venvPython)) {
@@ -670,7 +749,7 @@ export async function bootstrapPythonVirtualEnv(options: {
 async function tryBootstrapWithUv(options: {
   targetVenv: string
   venvPython: string
-  baseExec: string
+  pythonTarget: string
   reqPath: string
   profile: PythonBootstrapProfile
   cuda: boolean
@@ -682,7 +761,7 @@ async function tryBootstrapWithUv(options: {
   if (!existsSync(options.venvPython)) {
     const venvRes = await runBoundedCommand(
       'uv',
-      ['venv', options.targetVenv, '--python', options.baseExec, '--allow-existing'],
+      ['venv', options.targetVenv, '--python', options.pythonTarget, '--allow-existing'],
       120_000,
       options.signal,
       options.extraEnv,
@@ -851,6 +930,372 @@ function formatCommandFailure(prefix: string, outcome: BoundedCommandOutcome): s
   const detail = (outcome.stderr || outcome.stdout).trim().split(/\r?\n/).slice(-12).join(' | ')
   const codePart = `exitCode=${String(outcome.exitCode)}${outcome.signal ? ` signal=${outcome.signal}` : ''}`
   return detail ? `${prefix} (${codePart}): ${detail}` : `${prefix} (${codePart})`
+}
+
+export async function inspectWorkspaceRoot(
+  workspaceRoot: string,
+  pluginRoot: string,
+  options: { locked?: boolean; ensureExists?: boolean } = {},
+): Promise<RootCheckResult> {
+  const resolved = validateBootstrapWorkspaceRoot(workspaceRoot, pluginRoot)
+  if (options.ensureExists ?? true) {
+    await mkdir(resolved, { recursive: true })
+  }
+  const writable = isWritableDirectory(resolved)
+  if (!writable) {
+    throw new ValidationError(`workspaceRoot is not writable: ${resolved}`)
+  }
+  return {
+    ok: true,
+    workspaceRoot: resolved,
+    writable,
+    locked: Boolean(options.locked),
+  }
+}
+
+async function loadWorkspaceEnvironment(workspaceRoot: string, workspaceDir?: string): Promise<NodeJS.ProcessEnv> {
+  const merged: NodeJS.ProcessEnv = { ...process.env }
+  const mergeResolved = async (filePath: string, baseDir: string) => {
+    try {
+      const loaded = resolveEnvPaths(filterNonEmptyEnv(await loadEnvFile(filePath)), baseDir)
+      Object.assign(merged, loaded)
+    } catch {
+      // Malformed/unreadable .env files are surfaced separately during validation.
+    }
+  }
+  await mergeResolved(path.join(workspaceRoot, '.env'), workspaceRoot)
+  if (workspaceDir) {
+    await mergeResolved(path.join(workspaceDir, '.env'), workspaceDir)
+  }
+  return merged
+}
+
+export function evaluateWorkspaceDependencies(
+  workspace: ResolvedWorkspace,
+  healthCheck: Record<string, unknown> | undefined,
+  envValues: NodeJS.ProcessEnv,
+): WorkspaceDependenciesReport {
+  const rawModules = healthCheck && typeof healthCheck.modules === 'object' && healthCheck.modules !== null && !Array.isArray(healthCheck.modules)
+    ? healthCheck.modules as Record<string, unknown>
+    : {}
+  const supportedPython = healthCheck?.supportedPython === true
+  const isCloud = workspace.config.mode === 'cloud'
+  const credsPath = envValues.GOOGLE_APPLICATION_CREDENTIALS?.trim()
+  const credsReady = Boolean(credsPath && existsSync(resolveEnvPath(credsPath, workspace.root)))
+
+  const checkCapability = (spec: {
+    modules: readonly string[]
+    requiredForMode: boolean
+    configChecks: Array<{ label: string; ok: boolean }>
+  }): CapabilityDependencyStatus => {
+    const missingModules = supportedPython
+      ? spec.modules.filter((name) => rawModules[name] !== true)
+      : [...spec.modules]
+    const missingConfig = spec.configChecks.filter((item) => !item.ok).map((item) => item.label)
+    const pythonReady = supportedPython && missingModules.length === 0
+    const configReady = missingConfig.length === 0
+    return {
+      ready: pythonReady && configReady,
+      pythonReady,
+      configReady,
+      requiredForMode: spec.requiredForMode,
+      missingModules,
+      missingConfig,
+    }
+  }
+
+  return {
+    localImages: checkCapability({
+      modules: ['PIL', 'pillow_heif', 'yaml'],
+      requiredForMode: true,
+      configChecks: [],
+    }),
+    googleDrive: checkCapability({
+      modules: ['googleapiclient', 'google.auth'],
+      requiredForMode: isCloud,
+      configChecks: [
+        { label: 'config.drive.folderId', ok: Boolean(workspace.config.drive?.folderId?.trim()) },
+        {
+          label: credsPath ? 'GOOGLE_APPLICATION_CREDENTIALS (file missing)' : 'GOOGLE_APPLICATION_CREDENTIALS',
+          ok: credsReady,
+        },
+      ],
+    }),
+    geminiTriage: checkCapability({
+      modules: ['google.genai'],
+      requiredForMode: false,
+      configChecks: [
+        { label: 'GEMINI_API_KEY', ok: Boolean(envValues.GEMINI_API_KEY?.trim()) },
+        { label: 'GEMINI_MODEL', ok: Boolean(envValues.GEMINI_MODEL?.trim()) },
+      ],
+    }),
+    roboflow: checkCapability({
+      modules: ['roboflow'],
+      requiredForMode: isCloud,
+      configChecks: [
+        { label: 'config.roboflow.workspaceId', ok: Boolean(workspace.config.roboflow?.workspaceId?.trim()) },
+        { label: 'config.roboflow.projectId', ok: Boolean(workspace.config.roboflow?.projectId?.trim()) },
+        { label: 'ROBOFLOW_API_KEY', ok: Boolean(envValues.ROBOFLOW_API_KEY?.trim()) },
+      ],
+    }),
+    datasetAudit: checkCapability({
+      modules: ['PIL', 'yaml'],
+      requiredForMode: true,
+      configChecks: [],
+    }),
+    training: checkCapability({
+      modules: ['psutil', 'ultralytics', 'yaml'],
+      requiredForMode: true,
+      configChecks: [],
+    }),
+  }
+}
+
+export async function probeWorkspaceHardware(options: {
+  pluginRoot: string
+  workspace: ResolvedWorkspace
+  python: PythonProbeResult
+  environment: NodeJS.ProcessEnv
+  signal?: AbortSignal
+}): Promise<HardwareReadinessReport> {
+  const freeRamMb = Math.round(os.freemem() / 1024 / 1024)
+  const fallbackTotalRamMb = Math.round(os.totalmem() / 1024 / 1024)
+  const modules = options.python.healthCheck && typeof options.python.healthCheck.modules === 'object' && options.python.healthCheck.modules !== null
+    ? options.python.healthCheck.modules as Record<string, unknown>
+    : {}
+  const psutilAvailable = options.python.available && options.python.healthCheck?.supportedPython === true && modules.psutil === true
+  const ultralyticsInstalled = modules.ultralytics === true
+  const probeScriptPath = path.join(options.pluginRoot, 'tools', 'probe_hardware.py')
+
+  if (psutilAvailable && existsSync(probeScriptPath)) {
+    try {
+      const runner = new PythonRunner({
+        pluginRoot: options.pluginRoot,
+        executable: options.python.executable,
+        executableLocked: true,
+        environment: options.environment,
+      })
+      const runResult = await runner.run(
+        'tools/probe_hardware.py',
+        {
+          schemaVersion: '1.0',
+          type: 'TOOL_REQUEST',
+          tool: 'probe_hardware',
+          workspaceId: options.workspace.id,
+          runId: 'workspace_init_probe',
+          traceId: 'workspace_init_probe',
+          timestamp: new Date().toISOString(),
+          data: {
+            action: 'probe',
+            workspaceRoot: options.workspace.root,
+            workspaceConfig: options.workspace.config as unknown as import('./contracts.js').JsonObject,
+          },
+        },
+        15_000,
+        options.signal,
+      )
+      const data = runResult.terminal.data
+      const status = typeof data.status === 'string' ? data.status : 'UNKNOWN'
+      const cpuObj = (typeof data.cpu === 'object' && data.cpu !== null ? data.cpu : {}) as Record<string, unknown>
+      const gpus = parseHardwareGpus(data.gpus)
+      const physicalNvidiaGpus = parseHardwareGpus(data.physicalNvidiaGpus)
+      const warnings = Array.isArray(data.warnings) ? data.warnings.filter((item): item is string => typeof item === 'string') : []
+      const trainingReady = ultralyticsInstalled && (status === 'GPU_AVAILABLE' || status === 'CPU_ONLY_APPROVAL_REQUIRED')
+      return {
+        source: typeof data.source === 'string' ? data.source : 'local-hardware-probe',
+        cpu: {
+          logicalCores: typeof cpuObj.logicalCores === 'number' ? cpuObj.logicalCores : os.cpus().length,
+          physicalCores: typeof cpuObj.physicalCores === 'number' ? cpuObj.physicalCores : null,
+        },
+        ramMb: typeof data.ramMb === 'number' ? data.ramMb : fallbackTotalRamMb,
+        freeRamMb,
+        cudaAvailable: data.cudaAvailable === true,
+        torchInstalled: data.torchInstalled === true,
+        torchCudaBuild: typeof data.torchCudaBuild === 'string' ? data.torchCudaBuild : null,
+        gpus,
+        physicalNvidiaGpus,
+        status,
+        trainingReady,
+        warnings,
+        proposedConfig: typeof data.proposedConfig === 'object' && data.proposedConfig !== null && !Array.isArray(data.proposedConfig)
+          ? data.proposedConfig as Record<string, unknown>
+          : null,
+      }
+    } catch {
+      // Fall back to Node OS metrics when Python hardware probe cannot execute.
+    }
+  }
+
+  const nvidiaDetected = hasNvidiaGpu()
+  return {
+    source: 'node-os-fallback',
+    cpu: {
+      logicalCores: os.cpus().length,
+      physicalCores: null,
+    },
+    ramMb: fallbackTotalRamMb,
+    freeRamMb,
+    cudaAvailable: false,
+    torchInstalled: false,
+    torchCudaBuild: null,
+    gpus: [],
+    physicalNvidiaGpus: nvidiaDetected ? [{ index: 0, name: 'NVIDIA GPU detected via nvidia-smi', vramMb: 0 }] : [],
+    status: 'HARDWARE_PROBE_UNAVAILABLE',
+    trainingReady: false,
+    warnings: ['PSUTIL_MISSING_FOR_FULL_HARDWARE_PROBE'],
+    proposedConfig: null,
+  }
+}
+
+export async function createWorkspaceWithReadiness(options: {
+  pluginRoot: string
+  workspaceRoot: string
+  workspaceRootLocked?: boolean
+  initOptions: InitWorkspaceOptions
+  directPythonExecutable?: string
+  confirmPythonBootstrap?: boolean
+  pythonProfile?: PythonBootstrapProfile
+  pythonTimeoutMs?: number
+  reuseExistingPython?: boolean
+  forcePythonBootstrap?: boolean
+  signal?: AbortSignal
+}): Promise<CreateWorkspaceFlowResult> {
+  // Step 1: Validate and verify writability of workspaceRoot.
+  const rootCheck = await inspectWorkspaceRoot(options.workspaceRoot, options.pluginRoot, {
+    locked: Boolean(options.workspaceRootLocked),
+    ensureExists: true,
+  })
+
+  // Step 2: Scaffold workspace structure, config.yaml, AGENTS.md, and .env.
+  const scaffold = await initWorkspace(rootCheck.workspaceRoot, options.initOptions)
+  const workspace = scaffold.workspace
+
+  // Step 3: Check .venv / Python environment against workspace configuration.
+  const requestedProfile: PythonBootstrapProfile = options.pythonProfile ?? 'full'
+  const wsEnv = await loadWorkspaceEnvironment(rootCheck.workspaceRoot, workspace.root)
+  const venvPath = venvPythonPath(rootCheck.workspaceRoot)
+  const pluginVenvPath = venvPythonPath(options.pluginRoot)
+  const probeOptions = {
+    pluginRoot: options.pluginRoot,
+    workspaceRoot: rootCheck.workspaceRoot,
+    ...(options.directPythonExecutable ? { directExecutable: options.directPythonExecutable } : {}),
+    ...(process.env.PYTHON_EXECUTABLE ? { processEnvExecutable: process.env.PYTHON_EXECUTABLE } : {}),
+    ...(typeof wsEnv.PYTHON_EXECUTABLE === 'string' && wsEnv.PYTHON_EXECUTABLE.trim()
+      ? { workspaceEnvExecutable: wsEnv.PYTHON_EXECUTABLE.trim() }
+      : {}),
+    healthEnvironment: wsEnv,
+    profile: requestedProfile,
+  }
+
+  let python = resolvePythonExecutableInfo(probeOptions)
+  let profileReady = hasRequiredProfileModules(python.healthCheck, requestedProfile)
+  let bootstrapExecuted = false
+
+  // Step 4: Run bootstrap_python_env when environment is incomplete and user approved it.
+  if (!profileReady && options.confirmPythonBootstrap === true) {
+    const bootstrapped = await bootstrapPythonVirtualEnv({
+      pluginRoot: options.pluginRoot,
+      workspaceRoot: rootCheck.workspaceRoot,
+      ...(options.directPythonExecutable ? { basePython: options.directPythonExecutable } : {}),
+      profile: requestedProfile,
+      ...(options.pythonTimeoutMs !== undefined ? { timeoutMs: options.pythonTimeoutMs } : {}),
+      ...(options.reuseExistingPython !== undefined ? { reuseExisting: options.reuseExistingPython } : {}),
+      ...(options.forcePythonBootstrap !== undefined ? { force: options.forcePythonBootstrap } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
+    bootstrapExecuted = true
+    const reprobed = resolvePythonExecutableInfo({
+      ...probeOptions,
+      ...(bootstrapped.executable ? { directExecutable: bootstrapped.executable } : {}),
+    })
+    python = {
+      ...reprobed,
+      source: bootstrapped.source,
+      ...(bootstrapped.reused !== undefined ? { reused: bootstrapped.reused } : {}),
+      ...(bootstrapped.installer ? { installer: bootstrapped.installer } : {}),
+      ...(bootstrapped.cudaEnabled !== undefined ? { cudaEnabled: bootstrapped.cudaEnabled } : {}),
+      ...(bootstrapped.warnings ? { warnings: bootstrapped.warnings } : {}),
+    }
+    profileReady = hasRequiredProfileModules(python.healthCheck, requestedProfile)
+  }
+
+  const pythonEnv: PythonEnvReadiness = {
+    ...python,
+    venvPath,
+    venvExists: existsSync(venvPath),
+    pluginVenvPath,
+    pluginVenvExists: existsSync(pluginVenvPath),
+    profile: requestedProfile,
+    profileReady,
+    bootstrapRequired: !profileReady,
+    bootstrapExecuted,
+  }
+
+  // Step 5: Check per-capability Python modules and workspace config/.env readiness.
+  const dependencies = evaluateWorkspaceDependencies(workspace, python.healthCheck, wsEnv)
+
+  // Step 6: Check CPU, GPU, and RAM readiness prior to training.
+  const hardware = await probeWorkspaceHardware({
+    pluginRoot: options.pluginRoot,
+    workspace,
+    python,
+    environment: wsEnv,
+    ...(options.signal ? { signal: options.signal } : {}),
+  })
+
+  // Step 7: Build final readiness status and nextSteps for the UI.
+  const requiredEntries = Object.entries(dependencies).filter(([, dep]) => dep.requiredForMode)
+  const requiredPythonReady = requiredEntries.every(([, dep]) => dep.pythonReady)
+  const requiredConfigReady = requiredEntries.every(([, dep]) => dep.configReady)
+
+  const nextSteps: string[] = []
+  if (!pythonEnv.profileReady || !requiredPythonReady) {
+    nextSteps.push(`Call bootstrap_python_env({ confirm: true, profile: "${requestedProfile}" }) to create/update .venv and install missing Python packages.`)
+  }
+  for (const [capability, dep] of requiredEntries) {
+    if (!dep.configReady) {
+      nextSteps.push(`Configure ${capability} in ${path.join(workspace.root, '.env')} or config.yaml (missing: ${dep.missingConfig.join(', ')}).`)
+    }
+  }
+  if (hardware.status === 'TORCH_CPU_ONLY') {
+    nextSteps.push('Physical NVIDIA GPU detected without CUDA PyTorch; run bootstrap_python_env({ confirm: true, profile: "gpu", force: true }) before GPU training.')
+  } else if (hardware.status === 'NO_GPU_CPU_DISALLOWED') {
+    nextSteps.push('No CUDA GPU detected and training.allowCpu is false; configure GPU PyTorch or enable training.allowCpu only if CPU training is intended.')
+  }
+
+  const status: CreateWorkspaceFlowResult['status'] = !pythonEnv.profileReady || !requiredPythonReady
+    ? 'NEEDS_PYTHON_BOOTSTRAP'
+    : !requiredConfigReady
+      ? 'NEEDS_CONFIGURATION'
+      : 'READY'
+  const ready = status === 'READY'
+  if (ready) {
+    nextSteps.push(`Workspace ${workspace.id} is ready; call create_run({ workspaceId: "${workspace.id}" }) to start the pipeline.`)
+  }
+
+  return {
+    workspace,
+    createdDirectories: scaffold.createdDirectories,
+    createdFiles: scaffold.createdFiles,
+    skippedFiles: scaffold.skippedFiles,
+    ready,
+    status,
+    rootCheck,
+    pythonEnv,
+    dependencies,
+    hardware,
+    nextSteps,
+  }
+}
+
+function parseHardwareGpus(value: unknown): HardwareGpuInfo[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return []
+    const rec = item as Record<string, unknown>
+    if (typeof rec.index !== 'number' || typeof rec.name !== 'string' || typeof rec.vramMb !== 'number') return []
+    return [{ index: rec.index, name: rec.name, vramMb: rec.vramMb }]
+  })
 }
 
 export function isWritableDirectory(dirPath: string): boolean {
